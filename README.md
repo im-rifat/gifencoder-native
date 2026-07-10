@@ -5,6 +5,9 @@ A lightweight, high-performance native C/C++ library for encoding animated GIFs.
 > [!NOTE]
 > This project is a C++ port of the Java library [android-gif-encoder](https://github.com/nbadal/android-gif-encoder). It was converted from Java to C++ using an AI agent, along with custom memory management and performance optimizations.
 
+> [!TIP]
+> Want to use this library in web browsers? Check out the [WebAssembly (Wasm) Integration Guide](README_WASM.md) and the client-side example in the [html_examples/](html_examples/) directory.
+
 ---
 
 ## 🚀 Features
