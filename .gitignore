@@ -1,0 +1,26 @@
+# CMake build directories
+/build/
+/CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Compiled binaries and libraries
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exe
+gifencoder_demo
+demo.gif
+
+# IDEs and editors
+.vscode/
+.DS_Store
+.idea/
+*.swp
+*.swo
+
+# Temporary/log files
+*.log

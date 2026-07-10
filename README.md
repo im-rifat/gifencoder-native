@@ -1,0 +1,142 @@
+# Native GIF Encoder
+
+A lightweight, high-performance native C/C++ library for encoding animated GIFs. The library utilizes **NeuQuant** (Kohonen Neural-Net color quantization) to generate optimal 256-color palettes per frame and **LZW (Lempel-Ziv-Welch) compression** to output space-efficient GIF streams.
+
+> [!NOTE]
+> This project is a C++ port of the Java library [android-gif-encoder](https://github.com/nbadal/android-gif-encoder). It was converted from Java to C++ using an AI agent, along with custom memory management and performance optimizations.
+
+---
+
+## 🚀 Features
+
+* **High-Quality Quantization**: Employs Kohonen Neural Network clustering ([NeuQuant](include/NeuQuant.hpp)) to reduce 24-bit BGR colors to a high-fidelity 256-color palette.
+* **Variable Frame Rate**: Configure independent delays per frame or set a global frame rate.
+* **Animation Control**: Supports infinite looping or custom iteration counts via the Netscape 2.0 extension.
+* **Transparency & Disposal**: Configurable transparent color, transparent index mapping, and custom frame disposal methods.
+* **File & Stream Output**: Stream GIF bytes directly to a file on disk or write to an in-memory/custom standard `FILE*` stream.
+* **C-Compatible API**: Designed with a clean, standard C API interface for easy integration with C++ or bindings in other languages (Node.js, WebAssembly, Swift, Python).
+
+---
+
+## 📐 Project Architecture & Pipeline
+
+The pipeline outlines how a raw 24-bit BGR image frame is processed and outputted to the GIF file:
+
+```mermaid
+graph TD
+    A[Start GIF File / Stream] --> B[Configure Properties: Delay, Repeat, Size]
+    B --> C[Add Frame: Raw BGR Buffer]
+    C --> D[NeuQuant Color Quantization]
+    D --> E[Generate 256-Color Palette]
+    E --> F[Map BGR Pixels to Color Palette Indexes]
+    F --> G[LZW Compression of Indexed Pixels]
+    G --> H[Write Frame Blocks to Output File / Stream]
+    H --> I{More Frames?}
+    I -- Yes --> C
+    I -- No --> J[Write GIF Trailer 0x3b]
+    J --> K[Close Stream & Clean Up Memory]
+```
+
+### 🧩 Key Components
+
+#### 1. API Wrapper: [`GifEncoder`](include/GifEncoder.hpp)
+* **Implementation**: [GifEncoder.cpp](src/GifEncoder.cpp)
+* **Role**: Orchestrates the encoding workflow. It manages file streams, builds necessary logical screen descriptors, appends graphic control extensions, coordinates quantization and compression, and serializes raw bytes.
+* **API highlights**:
+  * `GifEncoder_create()` / `GifEncoder_destroy()`: Manage the lifecycle of the encoder.
+  * `GifEncoder_startFile()` / `GifEncoder_startStream()`: Set the destination and write the standard `GIF89a` header.
+  * `GifEncoder_addFrame()`: Submits a raw BGR frame buffer to the encoding pipeline.
+  * `GifEncoder_finish()`: Flushes remaining packets, appends the GIF trailer (`0x3b`), and safely closes files.
+
+#### 2. Color Quantizer: [`NeuQuant`](include/NeuQuant.hpp)
+* **Implementation**: [NeuQuant.cpp](src/NeuQuant.cpp)
+* **Role**: GIF images are limited to a maximum of 256 colors. NeuQuant processes 24-bit BGR color buffers to generate a representative 8-bit color palette.
+* **Mechanism**: It initializes a Kohonen Neural Network of 256 neurons, samples the pixels of the image frame, and trains the network to adapt to the color frequencies. Finally, it builds a lookup table (net index) to map each BGR pixel to the closest matching color index.
+
+#### 3. Compressor: [`LZWEncoder`](include/lzwencoder.hpp)
+* **Implementation**: [lzwencoder.cpp](src/lzwencoder.cpp)
+* **Role**: Compresses the indexed 8-bit image data using the LZW (Lempel-Ziv-Welch) algorithm.
+* **Mechanism**: Runs a dictionary-based LZW algorithm to identify recurring sequences of color indexes. The resulting codes are packed into variable-width bitstreams (starting from `code_size + 1` up to 12 bits) and formatted into standard GIF sub-blocks (maximum 255 bytes each).
+
+---
+
+## 🛠️ Getting Started
+
+### Prerequisites
+
+* A C++11 compatible compiler (GCC, Clang, MSVC)
+* [CMake](https://cmake.org/) (version 3.15 or newer)
+
+### Build Instructions
+
+1. Configure the build directory:
+   ```bash
+   cmake -B build -S .
+   ```
+
+2. Build the targets (compiles shared library, static library, and demo binary):
+   ```bash
+   cmake --build build
+   ```
+
+3. Run the demo application:
+   ```bash
+   ./build/gifencoder_demo
+   ```
+   This generates a `demo.gif` file consisting of 100 random, smooth color transition frames in the current directory.
+
+---
+
+## 💻 Usage Example
+
+Here is a basic C++ example showing how to initialize the encoder, set properties, add BGR frames, and finalize the GIF file:
+
+```cpp
+#include <iostream>
+#include <vector>
+#include "GifEncoder.hpp"
+
+int main() {
+    const int width = 320;
+    const int height = 240;
+    const std::string filename = "output.gif";
+
+    // 1. Create the encoder
+    GifEncoder* encoder = GifEncoder_create();
+    if (!encoder) {
+        std::cerr << "Failed to create GifEncoder" << std::endl;
+        return 1;
+    }
+
+    // 2. Configure properties
+    GifEncoder_setSize(encoder, width, height);
+    GifEncoder_setDelay(encoder, 100); // 100ms frame delay
+    GifEncoder_setRepeat(encoder, 0);   // Infinite loop
+
+    // 3. Start file writing
+    if (!GifEncoder_startFile(encoder, filename.c_str())) {
+        std::cerr << "Failed to start writing to file: " << filename << std::endl;
+        GifEncoder_destroy(encoder);
+        return 1;
+    }
+
+    // 4. Generate and add frames (BGR format)
+    std::vector<uint8_t> frameData(width * height * 3, 0);
+    for (int frame = 0; frame < 10; ++frame) {
+        // Populate frameData with your raw BGR pixels...
+        // e.g., set Red channel (index + 2) to frame count details
+        
+        GifEncoder_addFrame(encoder, frameData.data(), width, height);
+    }
+
+    // 5. Finalize output and release resources
+    if (GifEncoder_finish(encoder)) {
+        std::cout << "Successfully generated " << filename << std::endl;
+    } else {
+        std::cerr << "Failed to finalize GIF" << std::endl;
+    }
+    
+    GifEncoder_destroy(encoder);
+    return 0;
+}
+```
