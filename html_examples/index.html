@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Native C++ GIF Encoder in WebAssembly</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      background-color: #0f172a;
+      color: #e2e8f0;
+      margin: 0;
+      padding: 20px;
+    }
+    h1 {
+      color: #38bdf8;
+      margin-bottom: 5px;
+    }
+    p {
+      color: #94a3b8;
+      margin-top: 0;
+      margin-bottom: 20px;
+    }
+    #status {
+      font-size: 1.1rem;
+      padding: 10px 20px;
+      border-radius: 9999px;
+      background-color: #1e293b;
+      border: 1px solid #334155;
+      margin-bottom: 20px;
+    }
+    #gif-container {
+      margin-top: 20px;
+      padding: 15px;
+      border: 2px dashed #38bdf8;
+      border-radius: 12px;
+      background-color: #1e293b;
+      min-width: 200px;
+      min-height: 200px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    img {
+      border-radius: 8px;
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.3);
+    }
+  </style>
+</head>
+<body>
+
+  <h1>Native C++ GIF Encoder (WASM)</h1>
+  <p>Leverages native compiled C++ with NeuQuant and LZW for maximum performance directly in your browser.</p>
+  
+  <div id="status">Loading WASM Module...</div>
+  <div id="gif-container">No GIF generated yet.</div>
+
+  <script>
+    class WasmGifEncoder {
+      constructor(wasmModule) {
+        this.Module = wasmModule;
+        this.create = this.Module.cwrap('GifEncoder_create', 'number', []);
+        this.destroy = this.Module.cwrap('GifEncoder_destroy', 'void', ['number']);
+        this.setSize = this.Module.cwrap('GifEncoder_setSize', 'void', ['number', 'number', 'number']);
+        this.setDelay = this.Module.cwrap('GifEncoder_setDelay', 'void', ['number', 'number']);
+        this.setRepeat = this.Module.cwrap('GifEncoder_setRepeat', 'void', ['number', 'number']);
+        this.startFile = this.Module.cwrap('GifEncoder_startFile', 'number', ['number', 'string']);
+        
+        // Pass pixel data as a 'number' (pointer) referencing the WASM heap
+        this.addFrameRaw = this.Module.cwrap('GifEncoder_addFrame', 'number', ['number', 'number', 'number', 'number']);
+        
+        this.finish = this.Module.cwrap('GifEncoder_finish', 'number', ['number']);
+        this.encoderPtr = this.create();
+      }
+
+      init(width, height, delayMs = 100, repeat = 0) {
+        this.setSize(this.encoderPtr, width, height);
+        this.setDelay(this.encoderPtr, delayMs);
+        this.setRepeat(this.encoderPtr, repeat);
+        this.filename = "temp_output.gif";
+        this.startFile(this.encoderPtr, this.filename);
+      }
+
+      addFrame(bgrUint8Array, width, height) {
+        const size = bgrUint8Array.length;
+        
+        // Allocate space on the WASM heap using the exported _malloc function
+        const heapBufferPtr = this.Module._malloc(size);
+        
+        // Copy JavaScript Uint8Array into WASM linear heap memory
+        this.Module.HEAPU8.set(bgrUint8Array, heapBufferPtr);
+        
+        // Call C++ addFrame
+        const ok = this.addFrameRaw(this.encoderPtr, heapBufferPtr, width, height);
+        
+        // Free the memory to prevent memory leaks
+        this.Module._free(heapBufferPtr);
+        return ok === 1;
+      }
+
+      export() {
+        this.finish(this.encoderPtr);
+        // Read the completed GIF file from the virtual filesystem
+        const gifBytes = this.Module.FS.readFile(this.filename);
+        this.destroy(this.encoderPtr);
+        return gifBytes;
+      }
+    }
+
+    var Module = {
+      onRuntimeInitialized: function() {
+        document.getElementById('status').innerText = "WASM Loaded! Encoding GIF...";
+
+        const width = 200;
+        const height = 200;
+        const encoder = new WasmGifEncoder(Module);
+        encoder.init(width, height, 500, 0); // 500ms delay, infinite loop
+
+        // Frame 1: Pure Red
+        const frame1 = new Uint8Array(width * height * 3);
+        for (let i = 0; i < frame1.length; i += 3) {
+          frame1[i]     = 0;   // Blue
+          frame1[i + 1] = 0;   // Green
+          frame1[i + 2] = 255; // Red
+        }
+
+        // Frame 2: Pure Blue
+        const frame2 = new Uint8Array(width * height * 3);
+        for (let i = 0; i < frame2.length; i += 3) {
+          frame2[i]     = 255; // Blue
+          frame2[i + 1] = 0;   // Green
+          frame2[i + 2] = 0;   // Red
+        }
+
+        encoder.addFrame(frame1, width, height);
+        encoder.addFrame(frame2, width, height);
+
+        const gifBytes = encoder.export();
+
+        const blob = new Blob([gifBytes], { type: 'image/gif' });
+        const url = URL.createObjectURL(blob);
+        
+        const img = document.createElement('img');
+        img.src = url;
+        img.width = width;
+        img.height = height;
+
+        const container = document.getElementById('gif-container');
+        container.innerHTML = '';
+        container.appendChild(img);
+        document.getElementById('status').innerText = "GIF Generated Successfully!";
+        document.getElementById('status').style.backgroundColor = "#064e3b";
+        document.getElementById('status').style.borderColor = "#059669";
+        document.getElementById('status').style.color = "#a7f3d0";
+      }
+    };
+  </script>
+
+  <script src="gifencoder.js"></script>
+</body>
+</html>
