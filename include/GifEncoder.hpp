@@ -102,21 +102,25 @@ int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int 
 // GifEncoder_setDispose is ignored), and leaves pixels inside that rectangle transparent where
 // they are unchanged. A pixel is unchanged when every channel is within `tolerance` (0..255) of
 // the source pixel that produced its displayed colour, so the error never exceeds the tolerance.
-// A frame with no change is written as a 1x1 transparent frame that keeps its delay. One
-// palette slot is reserved for transparency; in GIFENC_PALETTE_LOCAL mode, later frames train
-// their palette on the changed rectangle only. Frames added while a transparent colour is set
-// (GifEncoder_setTransparent) are written in full, as without differencing.
+// A frame with no change is written as a 1x1 transparent frame that keeps its delay.
+// Transparent pixels use a reserved palette slot: a GIFENC_PALETTE_GLOBAL palette reserves it
+// when trained; in GIFENC_PALETTE_LOCAL mode only the palettes of changed rectangles do, and
+// those frames train their palette on the rectangle only. Frames added while a transparent
+// colour is set (GifEncoder_setTransparent) are written in full, as without differencing.
 // Keeps a copy of the displayed source pixels (width * height * 3 bytes) until finish().
 // Returns 0 (and changes nothing) for a NULL encoder, an unknown mode, a tolerance outside
-// 0..255, or once a frame of the current stream has been written. Persists across finish().
+// 0..255, once a frame of the current stream has been written, or when enabling it after
+// GifEncoder_analyzePixels fixed a shared palette without the slot. Persists across finish().
 int GifEncoder_setFrameDiff(GifEncoder* encoder, int mode, int tolerance);
 // Non-zero reserves one palette slot for the transparent colour: only pixels exactly equal to
 // it become transparent (by default, other pixels whose nearest palette entry is the one chosen
 // for transparency also do). Changes output only while a transparent colour is set; in
 // GIFENC_PALETTE_GLOBAL mode the slot is chosen with the shared palette, so the colour must be
-// set before the first frame (frame differencing always reserves it). Returns 0
-// (and changes nothing) for a NULL encoder or once a frame of the current stream has been
-// written. Persists across finish().
+// set before the first frame; with frame differencing on, the shared palette always reserves
+// it and a transparent colour uses it even without this setting. Returns 0 (and changes
+// nothing) for a NULL encoder, once a frame of the current stream has been written, or when
+// enabling it after GifEncoder_analyzePixels fixed a shared palette without the slot.
+// Persists across finish().
 int GifEncoder_setTransparentReserve(GifEncoder* encoder, int enable);
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h);
 void GifEncoder_setPosition(GifEncoder* encoder, int x, int y);
