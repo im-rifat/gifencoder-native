@@ -21,7 +21,6 @@ static const int ncycles = 100;
 static const int intbiasshift = 16;
 static const int intbias = 1 << intbiasshift;
 static const int gammashift = 10;
-static const int gamma = 1 << gammashift;
 static const int betashift = 10;
 static const int beta = intbias >> betashift;
 static const int betagamma = intbias << (gammashift - betashift);
@@ -55,6 +54,7 @@ void NeuQuant_init(NeuQuant* nq, uint8_t* thepic, int len, int sample) {
 /* Generate color map */
 uint8_t* colorMap(NeuQuant* nq) {
     uint8_t* map = (uint8_t*)malloc(3 * netsize);
+    if (!map) return NULL;
     int index[netsize];
     for (int i = 0; i < netsize; i++)
         index[nq->network[i][3]] = i;

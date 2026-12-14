@@ -7,15 +7,56 @@
 #include "GifEncoder.hpp"
 #include "lzwencoder.hpp"
 #include "NeuQuant.hpp"
+#include <limits.h>
 
-static double currentTimeMillis() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec / 1e9;
+// GIF stores dimensions as 16-bit values.
+static const int kMaxGifDimension = 0xFFFF;
+
+// Accepts dimensions that fit a GIF and whose BGR byte count (w * h * 3) fits in an int,
+// which NeuQuant and the LZW encoder use for lengths.
+static int isValidFrameSize(int width, int height) {
+    if (width <= 0 || height <= 0) return 0;
+    if (width > kMaxGifDimension || height > kMaxGifDimension) return 0;
+    return (size_t)width * (size_t)height * 3 <= (size_t)INT_MAX;
+}
+
+static void releaseFrameBuffers(GifEncoder* encoder) {
+    free(encoder->pixels);
+    encoder->pixels = NULL;
+    free(encoder->indexedPixels);
+    encoder->indexedPixels = NULL;
+    free(encoder->colorTab);
+    encoder->colorTab = NULL;
+}
+
+// Copies the caller's width x height frame into an encoder-owned buffer sized to the
+// encoder's dimensions, so later stages never read past the caller's frame. Frames of a
+// different size are cropped or padded with black, as in the original Java encoder.
+static int copyFramePixels(GifEncoder* encoder, const uint8_t* pixel, int width, int height) {
+    const int dstW = encoder->width;
+    const int dstH = encoder->height;
+    const size_t dstBytes = (size_t)dstW * (size_t)dstH * 3;
+
+    if (width == dstW && height == dstH) {
+        encoder->pixels = (uint8_t*)malloc(dstBytes);
+        if (!encoder->pixels) return 0;
+        memcpy(encoder->pixels, pixel, dstBytes);
+        return 1;
+    }
+
+    encoder->pixels = (uint8_t*)calloc(dstBytes, 1);
+    if (!encoder->pixels) return 0;
+    const size_t rowBytes = (size_t)(width < dstW ? width : dstW) * 3;
+    const int rows = height < dstH ? height : dstH;
+    for (int y = 0; y < rows; y++) {
+        memcpy(encoder->pixels + (size_t)y * dstW * 3, pixel + (size_t)y * width * 3, rowBytes);
+    }
+    return 1;
 }
 
 GifEncoder* GifEncoder_create() {
     GifEncoder* encoder = (GifEncoder*)malloc(sizeof(GifEncoder));
+    if (!encoder) return NULL;
     encoder->width = 1;
     encoder->height = 1;
     encoder->x = 0;
@@ -118,19 +159,23 @@ int GifEncoder_finish(GifEncoder* encoder) {
 
 // protected/internal functions
 
-void GifEncoder_analyzePixels(GifEncoder* encoder) {
-    if (!encoder->pixels) return;
+// Builds the palette and index buffer from encoder->pixels (width x height BGR).
+// Returns 0 on allocation failure; buffers stay owned by the encoder either way.
+static int analyzeFramePixels(GifEncoder* encoder) {
+    if (!encoder->pixels) return 0;
 
     int len = encoder->width * encoder->height * 3;
     int nPix = len / 3;
+    free(encoder->indexedPixels);
     encoder->indexedPixels = (uint8_t*)malloc(nPix);
+    if (!encoder->indexedPixels) return 0;
 
-//    double start = currentTimeMillis();
     NeuQuant nq = NeuQuant();
     NeuQuant_init(&nq, encoder->pixels, len, encoder->sample);
-    
+
+    free(encoder->colorTab);
     encoder->colorTab = NeuQuant_process(&nq); // RGB palette
-//    NeuQuant_destroy(nq);
+    if (!encoder->colorTab) return 0;
 
     // convert BGR to RGB
     for (int i = 0; i < 256*3; i += 3) {
@@ -158,6 +203,12 @@ void GifEncoder_analyzePixels(GifEncoder* encoder) {
 
     free(encoder->pixels);
     encoder->pixels = NULL;
+    return 1;
+}
+
+void GifEncoder_analyzePixels(GifEncoder* encoder) {
+    if (!encoder || !encoder->pixels) return;
+    analyzeFramePixels(encoder);
 }
 
 int GifEncoder_findClosest(GifEncoder* encoder, int c) {
@@ -276,41 +327,42 @@ void GifEncoder_writeImageDesc(GifEncoder* encoder) {
 }
 
 // Write pixel data using LZW encoder
-void GifEncoder_writePixels(GifEncoder* encoder) {
-    if (!encoder->indexedPixels) return;
+// Returns 0 if the LZW encoder cannot be allocated or the data cannot be written.
+static int writeFramePixels(GifEncoder* encoder) {
+    if (!encoder->indexedPixels || !encoder->outputStream) return 0;
 
     LZWEncoder* lzw = LZWEncoder_init(encoder->width, encoder->height, encoder->indexedPixels, encoder->colorDepth);
-    uint8_t* encodedData = NULL;
+    if (!lzw) return 0;
+
     size_t encodedSize = 0;
-    encodedData = LZW_encode(lzw, &encodedSize);
-//    LZW_encode(lzw, &encodedData, &encodedSize);
+    uint8_t* encodedData = LZW_encode(lzw, &encodedSize);
+    int ok = encodedData && encodedSize > 0 &&
+             fwrite(encodedData, 1, encodedSize, encoder->outputStream) == encodedSize;
 
-    if (encodedData && encodedSize > 0) {
-        fwrite(encodedData, 1, encodedSize, encoder->outputStream);
-        free(encodedData);
-        encodedData = NULL;
-    }
-
+    free(encodedData);
     LZWEncoder_free(lzw);
+    return ok;
+}
+
+void GifEncoder_writePixels(GifEncoder* encoder) {
+    if (!encoder) return;
+    writeFramePixels(encoder);
 }
 
 // -------------------- Add Frame --------------------
 
 int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int height) {
-    if (!encoder) return 0;
+    if (!encoder || !pixel || !encoder->started) return 0;
+    if (!isValidFrameSize(width, height)) return 0;
 
     if (!encoder->sizeSet) GifEncoder_setSize(encoder, width, height);
+    if (!isValidFrameSize(encoder->width, encoder->height)) return 0;
 
-//    if (encoder->pixels) {
-//        free(encoder->pixels);
-//        encoder->pixels = NULL;
-//    }
-    encoder->pixels = (uint8_t*)malloc(width * height * 3);
-    if (!encoder->pixels) return 0;
-    memcpy(encoder->pixels, pixel, width * height * 3);
-
-    // Analyze pixels -> create palette + indexedPixels
-    GifEncoder_analyzePixels(encoder);
+    releaseFrameBuffers(encoder);
+    if (!copyFramePixels(encoder, pixel, width, height) || !analyzeFramePixels(encoder)) {
+        releaseFrameBuffers(encoder);
+        return 0;
+    }
 
     // Write frame
     if (encoder->firstFrame) {
@@ -324,24 +376,9 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
 
     if (!encoder->firstFrame) GifEncoder_writePalette(encoder);
 
-    GifEncoder_writePixels(encoder);
+    int ok = writeFramePixels(encoder);
 
     encoder->firstFrame = 0;
-    
-    if (encoder->pixels) {
-        free(encoder->pixels);
-        encoder->pixels = NULL;
-    }
-    
-    if (encoder->indexedPixels) {
-        free(encoder->indexedPixels);
-        encoder->indexedPixels = NULL;
-    }
-    
-    if (encoder->colorTab) {
-        free(encoder->colorTab);
-        encoder->colorTab = NULL;
-    }
-
-    return 1;
+    releaseFrameBuffers(encoder);
+    return ok;
 }

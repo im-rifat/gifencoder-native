@@ -309,6 +309,10 @@ LZWEncoder *LZWEncoder_init(int width, int height, const uint8_t *pixels, int co
     };
     e->masks_len = sizeof(default_masks) / sizeof(default_masks[0]);
     e->masks = (int*)malloc(sizeof(int) * e->masks_len);
+    if (!e->masks) {
+        free(e->pixAry); free(e->htab); free(e->codetab); free(e);
+        return NULL;
+    }
     for (int i = 0; i < e->masks_len; ++i) e->masks[i] = default_masks[i];
 
     /* outs buffer */

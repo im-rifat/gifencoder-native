@@ -3,6 +3,8 @@ project(GifEncoder VERSION 1.0.0 LANGUAGES CXX C)
 # Use C++11 standard
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(GIFENCODER_ENABLE_WARNINGS "Compile with -Wall -Wextra" OFF)
+option(GIFENCODER_BUILD_TESTS "Build the gifencoder_tests executable and register it with CTest" ON)
 # Define source and header locations
 set(HEADERS
     include/GifEncoder.hpp
@@ -35,6 +37,27 @@ set_target_properties(gifencoder_static PROPERTIES OUTPUT_NAME gifencoder)
 # ---------------------------------------------------------
 add_executable(gifencoder_demo examples/main.cpp)
 target_link_libraries(gifencoder_demo PRIVATE gifencoder_static)
+# ---------------------------------------------------------
+# Tests
+# ---------------------------------------------------------
+if(GIFENCODER_BUILD_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_executable(gifencoder_tests tests/gifencoder_tests.cpp)
+    target_link_libraries(gifencoder_tests PRIVATE gifencoder_static Threads::Threads)
+    add_test(NAME gifencoder_tests COMMAND gifencoder_tests)
+endif()
+# ---------------------------------------------------------
+# Warnings
+# ---------------------------------------------------------
+if(GIFENCODER_ENABLE_WARNINGS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    foreach(target gifencoder gifencoder_static gifencoder_demo)
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endforeach()
+    if(GIFENCODER_BUILD_TESTS)
+        target_compile_options(gifencoder_tests PRIVATE -Wall -Wextra)
+    endif()
+endif()
 # ---------------------------------------------------------
 # Installation rules
 # ---------------------------------------------------------
