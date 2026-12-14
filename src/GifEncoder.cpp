@@ -78,6 +78,7 @@ GifEncoder* GifEncoder_create() {
     encoder->firstFrame = 1;
     encoder->sizeSet = 0;
     encoder->sample = 10;
+    encoder->dither = GIFENC_DITHER_NONE;
     return encoder;
 }
 
@@ -112,6 +113,11 @@ void GifEncoder_setFrameRate(GifEncoder* encoder, float fps) {
 
 void GifEncoder_setQuality(GifEncoder* encoder, int quality) {
     encoder->sample = quality > 0 ? quality : 1;
+}
+
+void GifEncoder_setDither(GifEncoder* encoder, int mode) {
+    if (!encoder) return;
+    encoder->dither = mode == GIFENC_DITHER_FLOYD_STEINBERG ? mode : GIFENC_DITHER_NONE;
 }
 
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h) {
@@ -159,6 +165,187 @@ int GifEncoder_finish(GifEncoder* encoder) {
 
 // protected/internal functions
 
+// Nearest RGB palette entry by squared distance. When usedMask is non-NULL, only entries
+// marked 1 qualify; returns 0 if none does.
+static int closestPaletteIndex(const uint8_t* rgbTab, int c, const uint8_t* usedMask) {
+    int r = (c >> 16) & 0xff;
+    int g = (c >> 8) & 0xff;
+    int b = c & 0xff;
+
+    int minpos = 0;
+    int dmin = 256*256*256;
+    for (int i = 0; i < 256*3; i += 3) {
+        int dr = r - rgbTab[i];
+        int dg = g - rgbTab[i+1];
+        int db = b - rgbTab[i+2];
+        int d = dr*dr + dg*dg + db*db;
+        int index = i / 3;
+        if ((!usedMask || usedMask[index] == 1) && d < dmin) {
+            dmin = d;
+            minpos = index;
+        }
+    }
+    return minpos;
+}
+
+// -------------------- Floyd-Steinberg dithering --------------------
+
+// Errors are accumulated in sixteenths (the Floyd-Steinberg weight denominator) and scaled
+// by kDitherStrength / 16 when read back. Full strength over-amplifies noise on smooth
+// content; applying the scale at read time avoids a truncation dead zone for small errors.
+static const int kDitherStrength = 15;
+static const int kDitherScale = 16 * 16;
+
+// Palette copy sorted by green, for an exact squared-distance nearest-colour search that
+// stops once the green difference alone exceeds the best distance found.
+struct DitherPalette {
+    int entries[256][4]; // b, g, r, palette index
+    int start[256];      // first sorted position whose green is >= the key
+    int count;
+};
+
+static void buildDitherPalette(DitherPalette* pal, const uint8_t* rgbTab, int excluded) {
+    pal->count = 0;
+    for (int i = 0; i < 256; i++) {
+        if (i == excluded) continue;
+        const int g = rgbTab[i * 3 + 1];
+        int j = pal->count++;
+        while (j > 0 && pal->entries[j - 1][1] > g) {
+            memcpy(pal->entries[j], pal->entries[j - 1], sizeof(pal->entries[j]));
+            j--;
+        }
+        pal->entries[j][0] = rgbTab[i * 3 + 2];
+        pal->entries[j][1] = g;
+        pal->entries[j][2] = rgbTab[i * 3];
+        pal->entries[j][3] = i;
+    }
+    int pos = 0;
+    for (int g = 0; g < 256; g++) {
+        while (pos < pal->count - 1 && pal->entries[pos][1] < g) pos++;
+        pal->start[g] = pos;
+    }
+}
+
+static int nearestDitherColor(const DitherPalette* pal, int b, int g, int r) {
+    int best = 0;
+    int bestDist = INT_MAX;
+    int up = pal->start[g];
+    int down = up - 1;
+    while (up < pal->count || down >= 0) {
+        if (up < pal->count) {
+            const int* e = pal->entries[up];
+            const int dg = e[1] - g;
+            if (dg * dg >= bestDist) {
+                up = pal->count;
+            } else {
+                const int db = e[0] - b, dr = e[2] - r;
+                const int d = db * db + dg * dg + dr * dr;
+                if (d < bestDist) { bestDist = d; best = e[3]; }
+                up++;
+            }
+        }
+        if (down >= 0) {
+            const int* e = pal->entries[down];
+            const int dg = e[1] - g;
+            if (dg * dg >= bestDist) {
+                down = -1;
+            } else {
+                const int db = e[0] - b, dr = e[2] - r;
+                const int d = db * db + dg * dg + dr * dr;
+                if (d < bestDist) { bestDist = d; best = e[3]; }
+                down--;
+            }
+        }
+    }
+    return best;
+}
+
+static inline int clampByte(int v) {
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+}
+
+// Rounds half away from zero without shifting negative values.
+static inline int diffusedError(int accumulated) {
+    const int v = accumulated * kDitherStrength;
+    return v >= 0 ? (v + kDitherScale / 2) / kDitherScale
+                  : -((-v + kDitherScale / 2) / kDitherScale);
+}
+
+// Maps encoder->pixels (BGR) to palette indices with serpentine Floyd-Steinberg diffusion.
+// colorTab must already be RGB. With a transparent colour set, transIndex is chosen first;
+// pixels equal to that colour map to it and neither give nor receive error, and no other
+// pixel may map to it. Returns 0 on allocation failure.
+static int ditherFloydSteinberg(GifEncoder* encoder) {
+    const int w = encoder->width;
+    const int h = encoder->height;
+    const uint8_t* tab = encoder->colorTab;
+    const int hasKey = encoder->transparent != -1;
+    const int keyR = (encoder->transparent >> 16) & 0xff;
+    const int keyG = (encoder->transparent >> 8) & 0xff;
+    const int keyB = encoder->transparent & 0xff;
+    int excluded = -1;
+    if (hasKey) {
+        excluded = closestPaletteIndex(tab, encoder->transparent, NULL);
+        encoder->transIndex = excluded;
+    }
+
+    DitherPalette pal;
+    buildDitherPalette(&pal, tab, excluded);
+
+    // Two error rows (current and next) with one guard pixel on each side. Each cell
+    // receives at most 16 weighted errors of magnitude <= 255, so |value| <= 4080 fits int16.
+    const size_t stride = (size_t)(w + 2) * 3;
+    int16_t* rows = (int16_t*)calloc(stride * 2, sizeof(int16_t));
+    if (!rows) return 0;
+    int16_t* cur = rows;
+    int16_t* next = rows + stride;
+
+    for (int y = 0; y < h; y++) {
+        const int reverse = y & 1;
+        const int step = reverse ? -3 : 3;
+        for (int i = 0; i < w; i++) {
+            const int x = reverse ? w - 1 - i : i;
+            const size_t p = (size_t)y * w + x;
+            const uint8_t* src = encoder->pixels + p * 3;
+            int16_t* err = cur + (size_t)(x + 1) * 3;
+
+            if (hasKey && src[0] == keyB && src[1] == keyG && src[2] == keyR) {
+                err[0] = err[1] = err[2] = 0;
+                encoder->indexedPixels[p] = (uint8_t)excluded;
+                encoder->usedEntry[excluded] = 1;
+                continue;
+            }
+
+            int c[3];
+            for (int ch = 0; ch < 3; ch++) {
+                c[ch] = clampByte(src[ch] + diffusedError(err[ch]));
+                err[ch] = 0;
+            }
+            const int index = nearestDitherColor(&pal, c[0], c[1], c[2]);
+            encoder->indexedPixels[p] = (uint8_t)index;
+            encoder->usedEntry[index] = 1;
+
+            const uint8_t* q = tab + index * 3; // RGB
+            const int quantized[3] = { q[2], q[1], q[0] };
+            int16_t* below = next + (size_t)(x + 1) * 3;
+            for (int ch = 0; ch < 3; ch++) {
+                const int e = c[ch] - quantized[ch];
+                err[step + ch] = (int16_t)(err[step + ch] + e * 7);
+                below[-step + ch] = (int16_t)(below[-step + ch] + e * 3);
+                below[ch] = (int16_t)(below[ch] + e * 5);
+                below[step + ch] = (int16_t)(below[step + ch] + e);
+            }
+        }
+        int16_t* t = cur;
+        cur = next;
+        next = t;
+        memset(next, 0, stride * sizeof(int16_t));
+    }
+
+    free(rows);
+    return 1;
+}
+
 // Builds the palette and index buffer from encoder->pixels (width x height BGR).
 // Returns 0 on allocation failure; buffers stay owned by the encoder either way.
 static int analyzeFramePixels(GifEncoder* encoder) {
@@ -186,18 +373,23 @@ static int analyzeFramePixels(GifEncoder* encoder) {
     }
 
     // map pixels to palette
-    int k = 0;
-    for (int i = 0; i < nPix; i++) {
-        int index = NeuQuant_map(&nq, encoder->pixels[k], encoder->pixels[k+1], encoder->pixels[k+2]);
-        k += 3;
-        encoder->usedEntry[index] = 1;
-        encoder->indexedPixels[i] = (uint8_t)index;
+    const int dithered = encoder->dither == GIFENC_DITHER_FLOYD_STEINBERG;
+    if (dithered) {
+        if (!ditherFloydSteinberg(encoder)) return 0;
+    } else {
+        int k = 0;
+        for (int i = 0; i < nPix; i++) {
+            int index = NeuQuant_map(&nq, encoder->pixels[k], encoder->pixels[k+1], encoder->pixels[k+2]);
+            k += 3;
+            encoder->usedEntry[index] = 1;
+            encoder->indexedPixels[i] = (uint8_t)index;
+        }
     }
 
     encoder->colorDepth = 8;
     encoder->palSize = 7;
 
-    if (encoder->transparent != -1) {
+    if (encoder->transparent != -1 && !dithered) {
         encoder->transIndex = GifEncoder_findClosest(encoder, encoder->transparent);
     }
 
@@ -213,25 +405,7 @@ void GifEncoder_analyzePixels(GifEncoder* encoder) {
 
 int GifEncoder_findClosest(GifEncoder* encoder, int c) {
     if (!encoder->colorTab) return -1;
-
-    int r = (c >> 16) & 0xff;
-    int g = (c >> 8) & 0xff;
-    int b = c & 0xff;
-
-    int minpos = 0;
-    int dmin = 256*256*256;
-    for (int i = 0; i < 256*3; i += 3) {
-        int dr = r - encoder->colorTab[i];
-        int dg = g - encoder->colorTab[i+1];
-        int db = b - encoder->colorTab[i+2];
-        int d = dr*dr + dg*dg + db*db;
-        int index = i / 3;
-        if (encoder->usedEntry[index] == 1 && d < dmin) {
-            dmin = d;
-            minpos = index;
-        }
-    }
-    return minpos;
+    return closestPaletteIndex(encoder->colorTab, c, encoder->usedEntry);
 }
 
 void GifEncoder_writeShort(GifEncoder* encoder, int value) {

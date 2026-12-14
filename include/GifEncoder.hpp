@@ -39,7 +39,14 @@ typedef struct {
     int firstFrame;
     int sizeSet;             // if false, get size from first frame
     int sample;              // default sample interval for quantizer
+    int dither;              // GIFENC_DITHER_* mode (appended to keep field offsets stable)
 } GifEncoder;
+
+// Dither modes for GifEncoder_setDither.
+enum {
+    GIFENC_DITHER_NONE = 0,           // nearest palette colour (default)
+    GIFENC_DITHER_FLOYD_STEINBERG = 1 // serpentine Floyd-Steinberg error diffusion
+};
 
 GifEncoder* GifEncoder_create();
 void GifEncoder_destroy(GifEncoder* encoder);
@@ -51,6 +58,8 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
 int GifEncoder_finish(GifEncoder* encoder);
 void GifEncoder_setFrameRate(GifEncoder* encoder, float fps);
 void GifEncoder_setQuality(GifEncoder* encoder, int quality);
+// Selects a GIFENC_DITHER_* mode for subsequent frames; unknown modes select GIFENC_DITHER_NONE.
+void GifEncoder_setDither(GifEncoder* encoder, int mode);
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h);
 void GifEncoder_setPosition(GifEncoder* encoder, int x, int y);
 int GifEncoder_startStream(GifEncoder* encoder, FILE* stream);

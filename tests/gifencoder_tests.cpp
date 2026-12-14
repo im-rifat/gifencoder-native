@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cmath>
 #include <thread>
 #include <vector>
 
@@ -207,9 +208,10 @@ struct EncodeOptions {
     int repeat;      // -1 = not set
     int transparent; // -1 = not set
     int quality;     // 0 = default
+    int dither;      // -1 = not set
     int sizeW, sizeH; // 0 = not set
     EncodeOptions()
-        : delayMs(100), repeat(0), transparent(-1), quality(0), sizeW(0), sizeH(0) {}
+        : delayMs(100), repeat(0), transparent(-1), quality(0), dither(-1), sizeW(0), sizeH(0) {}
 };
 
 struct Frame {
@@ -236,6 +238,9 @@ static bool encodeFrames(const std::vector<Frame>& frames, const EncodeOptions& 
     if (opt.repeat >= 0) GifEncoder_setRepeat(e, opt.repeat);
     if (opt.transparent >= 0) GifEncoder_setTransparent(e, opt.transparent);
     if (opt.quality > 0) GifEncoder_setQuality(e, opt.quality);
+#ifndef GIFENC_TESTS_BASELINE_API
+    if (opt.dither >= 0) GifEncoder_setDither(e, opt.dither);
+#endif
     bool ok = GifEncoder_startStream(e, f) == 1;
     for (size_t i = 0; ok && i < frames.size(); i++) {
         Bytes copy(frames[i].bgr); // the API takes a non-const pointer
@@ -490,11 +495,11 @@ static void testFrameLargerThanSize() {
     CHECK(maxErr <= 8);
 }
 
-static void testDeterminismAcrossThreads() {
+static void testDeterminismAcrossThreads(int dither) {
     std::vector<Frame> frames;
     frames.push_back(makeNoise(48, 40, 11));
     frames.push_back(makeGradient(48, 40));
-    EncodeOptions opt;
+    EncodeOptions opt; opt.dither = dither;
     Bytes a, b, t1, t2;
     CHECK(encodeFrames(frames, opt, &a));
     CHECK(encodeFrames(frames, opt, &b));
@@ -507,6 +512,166 @@ static void testDeterminismAcrossThreads() {
     CHECK(ok1 && ok2);
     CHECK(t1 == a && t2 == a);
 }
+
+
+// -------------------- Dithering --------------------
+
+#ifndef GIFENC_PRINT_GOLDEN
+// PSNR over BGR images; radius > 0 compares box-blurred images, which approximates how
+// banding is perceived and rewards dithering that preserves local average colour.
+static double psnr(const Bytes& a, const Bytes& b, int w, int h, int radius) {
+    double se = 0;
+    long count = 0;
+    for (int y = radius; y < h - radius; y++)
+        for (int x = radius; x < w - radius; x++)
+            for (int c = 0; c < 3; c++) {
+                long sa = 0, sb = 0;
+                for (int dy = -radius; dy <= radius; dy++)
+                    for (int dx = -radius; dx <= radius; dx++) {
+                        size_t k = ((size_t)(y + dy) * w + (x + dx)) * 3 + c;
+                        sa += a[k];
+                        sb += b[k];
+                    }
+                const double n = (2.0 * radius + 1) * (2.0 * radius + 1);
+                const double d = (sa - sb) / n;
+                se += d * d;
+                count++;
+            }
+    if (se == 0) return 99.0;
+    return 10.0 * log10(255.0 * 255.0 / (se / count));
+}
+
+static bool encodeAndDecodeSingle(const Frame& f, const EncodeOptions& opt, DecodedGif* d, Bytes* bgr) {
+    Bytes gif;
+    if (!encodeFrames(std::vector<Frame>(1, f), opt, &gif)) return false;
+    if (!decodeGif(gif, d) || d->frames.size() != 1) return false;
+    *bgr = frameToBgr(d->frames[0]);
+    return true;
+}
+
+static void testSetDitherModes() {
+    std::vector<Frame> frames(1, makeGradient(64, 48));
+    Bytes base, unknown, none, fs;
+    EncodeOptions opt;
+    CHECK(encodeFrames(frames, opt, &base));
+    opt.dither = 99;
+    CHECK(encodeFrames(frames, opt, &unknown));
+    opt.dither = GIFENC_DITHER_NONE;
+    CHECK(encodeFrames(frames, opt, &none));
+    opt.dither = GIFENC_DITHER_FLOYD_STEINBERG;
+    CHECK(encodeFrames(frames, opt, &fs));
+    CHECK(unknown == base);
+    CHECK(none == base);
+    CHECK(fs != base);
+
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(e->dither == GIFENC_DITHER_NONE);
+    GifEncoder_setDither(e, GIFENC_DITHER_FLOYD_STEINBERG);
+    CHECK(e->dither == GIFENC_DITHER_FLOYD_STEINBERG);
+    GifEncoder_setDither(e, -3);
+    CHECK(e->dither == GIFENC_DITHER_NONE);
+    GifEncoder_setDither(e, GIFENC_DITHER_FLOYD_STEINBERG);
+    FILE* f = tmpfile();
+    CHECK(f != NULL);
+    if (f) {
+        GifEncoder_startStream(e, f);
+        GifEncoder_finish(e);
+        CHECK(e->dither == GIFENC_DITHER_FLOYD_STEINBERG); // finish keeps settings
+        fclose(f);
+    }
+    GifEncoder_destroy(e);
+}
+
+static void testDitherStructureAndEdgeDimensions() {
+    std::vector<Frame> frames;
+    frames.push_back(makeGradient(21, 13));
+    frames.push_back(makeNoise(21, 13, 5));
+    EncodeOptions opt; opt.dither = GIFENC_DITHER_FLOYD_STEINBERG; opt.delayMs = 50; opt.repeat = 2;
+    Bytes gif;
+    CHECK(encodeFrames(frames, opt, &gif));
+    DecodedGif d;
+    CHECK(decodeGif(gif, &d));
+    CHECK(d.width == 21 && d.height == 13 && d.loop == 2 && d.frames.size() == 2);
+    for (size_t i = 0; i < d.frames.size(); i++) CHECK(d.frames[i].delay == 5);
+
+    const int dims[][2] = { {1, 1}, {1, 9}, {9, 1}, {17, 9}, {3, 5}, {255, 2} };
+    for (size_t i = 0; i < sizeof(dims) / sizeof(dims[0]); i++) {
+        DecodedGif dd;
+        Bytes bgr;
+        CHECK(encodeAndDecodeSingle(makeNoise(dims[i][0], dims[i][1], 3), opt, &dd, &bgr));
+        CHECK(dd.width == dims[i][0] && dd.height == dims[i][1]);
+    }
+}
+
+// Extreme inputs exercise clamping before the palette lookup.
+static void testDitherExtremeInputs() {
+    EncodeOptions opt; opt.dither = GIFENC_DITHER_FLOYD_STEINBERG;
+    const Frame inputs[] = { makeSolid(31, 17, 0, 0, 0), makeSolid(31, 17, 255, 255, 255),
+                             makeChecker(31, 17) };
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+        DecodedGif d;
+        Bytes bgr;
+        CHECK(encodeAndDecodeSingle(inputs[i], opt, &d, &bgr));
+        if (bgr.size() != inputs[i].bgr.size()) continue;
+        double drift[3] = { 0, 0, 0 };
+        for (size_t k = 0; k < bgr.size(); k++) drift[k % 3] += (int)bgr[k] - (int)inputs[i].bgr[k];
+        const double n = (double)inputs[i].w * inputs[i].h;
+        for (int c = 0; c < 3; c++) CHECK(fabs(drift[c] / n) < 8.0);
+    }
+}
+
+static void testDitherReducesBanding() {
+    const int w = 256, h = 128;
+    Frame src = makeGradient(w, h);
+    EncodeOptions none, fs;
+    fs.dither = GIFENC_DITHER_FLOYD_STEINBERG;
+    DecodedGif d1, d2;
+    Bytes plain, dithered;
+    CHECK(encodeAndDecodeSingle(src, none, &d1, &plain));
+    CHECK(encodeAndDecodeSingle(src, fs, &d2, &dithered));
+    if (plain.size() != src.bgr.size() || dithered.size() != src.bgr.size()) return;
+
+    const double blurNone = psnr(src.bgr, plain, w, h, 2);
+    const double blurFs = psnr(src.bgr, dithered, w, h, 2);
+    const double rawFs = psnr(src.bgr, dithered, w, h, 0);
+    if (blurFs <= blurNone + 1.0 || rawFs < 24.0) {
+        fprintf(stderr, "dither quality: blur none %.2f fs %.2f, raw fs %.2f\n", blurNone, blurFs, rawFs);
+    }
+    CHECK(blurFs > blurNone + 1.0);
+    CHECK(rawFs >= 24.0);
+
+    double drift[3] = { 0, 0, 0 };
+    for (size_t k = 0; k < src.bgr.size(); k++) drift[k % 3] += (int)dithered[k] - (int)src.bgr[k];
+    for (int c = 0; c < 3; c++) CHECK(fabs(drift[c] / ((double)w * h)) < 1.0);
+}
+
+static void testDitherTransparency() {
+    const int w = 40, h = 30;
+    std::vector<Frame> frames;
+    frames.push_back(makeKeyed(w, h));
+    frames.push_back(makeGradient(w, h)); // contains no key-coloured pixels
+    EncodeOptions opt; opt.dither = GIFENC_DITHER_FLOYD_STEINBERG; opt.transparent = 0x00FF00;
+    Bytes gif;
+    CHECK(encodeFrames(frames, opt, &gif));
+    DecodedGif d;
+    CHECK(decodeGif(gif, &d));
+    CHECK(d.frames.size() == 2);
+    if (d.frames.size() != 2) return;
+    for (size_t f = 0; f < 2; f++) {
+        const DecodedFrame& fr = d.frames[f];
+        CHECK(fr.transparent >= 0);
+        int mismatches = 0;
+        for (size_t i = 0; i < fr.indices.size(); i++) {
+            const uint8_t* p = &frames[f].bgr[i * 3];
+            const bool key = p[0] == 0 && p[1] == 255 && p[2] == 0;
+            if (key != (fr.indices[i] == fr.transparent)) mismatches++;
+        }
+        CHECK(mismatches == 0);
+    }
+}
+#endif
 
 #ifdef GIFENC_PRINT_GOLDEN
 int main() {
@@ -526,7 +691,13 @@ int main() {
     testInvalidArguments();
     testFrameSmallerThanSize();
     testFrameLargerThanSize();
-    testDeterminismAcrossThreads();
+    testDeterminismAcrossThreads(-1);
+    testDeterminismAcrossThreads(GIFENC_DITHER_FLOYD_STEINBERG);
+    testSetDitherModes();
+    testDitherStructureAndEdgeDimensions();
+    testDitherExtremeInputs();
+    testDitherReducesBanding();
+    testDitherTransparency();
 
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);

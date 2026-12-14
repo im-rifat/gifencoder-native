@@ -70,7 +70,9 @@
         this.setDelay = this.Module.cwrap('GifEncoder_setDelay', 'void', ['number', 'number']);
         this.setRepeat = this.Module.cwrap('GifEncoder_setRepeat', 'void', ['number', 'number']);
         this.startFile = this.Module.cwrap('GifEncoder_startFile', 'number', ['number', 'string']);
-        
+        // Undefined when the module was built without _GifEncoder_setDither in EXPORTED_FUNCTIONS
+        this.setDither = this.Module.cwrap('GifEncoder_setDither', 'void', ['number', 'number']);
+
         // Pass pixel data as a 'number' (pointer) referencing the WASM heap
         this.addFrameRaw = this.Module.cwrap('GifEncoder_addFrame', 'number', ['number', 'number', 'number', 'number']);
         
@@ -78,10 +80,12 @@
         this.encoderPtr = this.create();
       }
 
-      init(width, height, delayMs = 100, repeat = 0) {
+      // dither: 0 = none (default), 1 = Floyd-Steinberg
+      init(width, height, delayMs = 100, repeat = 0, dither = 0) {
         this.setSize(this.encoderPtr, width, height);
         this.setDelay(this.encoderPtr, delayMs);
         this.setRepeat(this.encoderPtr, repeat);
+        if (this.setDither) this.setDither(this.encoderPtr, dither);
         this.filename = "temp_output.gif";
         this.startFile(this.encoderPtr, this.filename);
       }

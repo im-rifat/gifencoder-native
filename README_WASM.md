@@ -25,7 +25,7 @@ emcc src/GifEncoder.cpp src/NeuQuant.cpp src/lzwencoder.cpp \
   -s WASM=1 \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s FORCE_FILESYSTEM=1 \
-  -s EXPORTED_FUNCTIONS="['_GifEncoder_create', '_GifEncoder_destroy', '_GifEncoder_setSize', '_GifEncoder_setDelay', '_GifEncoder_setRepeat', '_GifEncoder_startFile', '_GifEncoder_addFrame', '_GifEncoder_finish', '_malloc', '_free']" \
+  -s EXPORTED_FUNCTIONS="['_GifEncoder_create', '_GifEncoder_destroy', '_GifEncoder_setSize', '_GifEncoder_setDelay', '_GifEncoder_setRepeat', '_GifEncoder_setDither', '_GifEncoder_startFile', '_GifEncoder_addFrame', '_GifEncoder_finish', '_malloc', '_free']" \
   -s EXPORTED_RUNTIME_METHODS="['ccall', 'cwrap', 'HEAPU8', 'FS']" \
   -o html_examples/gifencoder.js
 ```
@@ -76,6 +76,8 @@ class WasmGifEncoder {
     this.setSize = this.Module.cwrap('GifEncoder_setSize', 'void', ['number', 'number', 'number']);
     this.setDelay = this.Module.cwrap('GifEncoder_setDelay', 'void', ['number', 'number']);
     this.setRepeat = this.Module.cwrap('GifEncoder_setRepeat', 'void', ['number', 'number']);
+    // 0 = GIFENC_DITHER_NONE (default), 1 = GIFENC_DITHER_FLOYD_STEINBERG
+    this.setDither = this.Module.cwrap('GifEncoder_setDither', 'void', ['number', 'number']);
     this.startFile = this.Module.cwrap('GifEncoder_startFile', 'number', ['number', 'string']);
     this.addFrameRaw = this.Module.cwrap('GifEncoder_addFrame', 'number', ['number', 'number', 'number', 'number']);
     this.finish = this.Module.cwrap('GifEncoder_finish', 'number', ['number']);
