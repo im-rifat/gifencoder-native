@@ -42,6 +42,7 @@ struct DecodedFrame {
     int delay;       // hundredths of a second
     int dispose;
     int transparent; // transparent index, -1 if none
+    bool localTable; // frame carries its own colour table
     Bytes palette;   // RGB triplets (local or global)
     Bytes indices;
 };
@@ -49,6 +50,7 @@ struct DecodedFrame {
 struct DecodedGif {
     int width, height;
     int loop; // -1 if no NETSCAPE extension
+    bool globalTable;
     std::vector<DecodedFrame> frames;
 };
 
@@ -126,6 +128,7 @@ static bool decodeGif(const Bytes& gif, DecodedGif* result) {
     result->frames.clear();
 
     Bytes globalPalette;
+    result->globalTable = (lsdFlags & 0x80) != 0;
     if (lsdFlags & 0x80) {
         size_t sz = 3u << ((lsdFlags & 7) + 1);
         if (p + sz > n) return false;
@@ -165,6 +168,7 @@ static bool decodeGif(const Bytes& gif, DecodedGif* result) {
             const int flags = gif[p + 8];
             p += 9;
             if (flags & 0x40) return false; // interlace is never produced by this encoder
+            f.localTable = (flags & 0x80) != 0;
             if (flags & 0x80) {
                 size_t sz = 3u << ((flags & 7) + 1);
                 if (p + sz > n) return false;
@@ -210,6 +214,11 @@ static Bytes frameToBgr(const DecodedFrame& f) {
 
 // -------------------- Encoding helpers --------------------
 
+struct Frame {
+    Bytes bgr;
+    int w, h;
+};
+
 struct EncodeOptions {
     int delayMs;
     int repeat;      // -1 = not set
@@ -217,13 +226,11 @@ struct EncodeOptions {
     int quality;     // 0 = default
     int dither;      // -1 = not set
     int sizeW, sizeH; // 0 = not set
+    int paletteMode;  // -1 = not set
+    const std::vector<Frame>* paletteSamples; // passed to addPaletteSample before frames
     EncodeOptions()
-        : delayMs(100), repeat(0), transparent(-1), quality(0), dither(-1), sizeW(0), sizeH(0) {}
-};
-
-struct Frame {
-    Bytes bgr;
-    int w, h;
+        : delayMs(100), repeat(0), transparent(-1), quality(0), dither(-1), sizeW(0), sizeH(0),
+          paletteMode(-1), paletteSamples(NULL) {}
 };
 
 static bool readStream(FILE* f, Bytes* out) {
@@ -249,6 +256,13 @@ static bool encodeFrames(const std::vector<Frame>& frames, const EncodeOptions& 
     if (opt.dither >= 0) GifEncoder_setDither(e, opt.dither);
 #endif
     bool ok = GifEncoder_startStream(e, f) == 1;
+#ifndef GIFENC_TESTS_BASELINE_API
+    if (opt.paletteMode >= 0) ok = ok && GifEncoder_setPaletteMode(e, opt.paletteMode) == 1;
+    for (size_t i = 0; ok && opt.paletteSamples && i < opt.paletteSamples->size(); i++) {
+        const Frame& sf = (*opt.paletteSamples)[i];
+        ok = GifEncoder_addPaletteSample(e, &sf.bgr[0], sf.w, sf.h) == 1;
+    }
+#endif
     for (size_t i = 0; ok && i < frames.size(); i++) {
         Bytes copy(frames[i].bgr); // the API takes a non-const pointer
         ok = GifEncoder_addFrame(e, copy.empty() ? NULL : &copy[0], frames[i].w, frames[i].h) == 1;
@@ -318,11 +332,32 @@ static Frame makeKeyed(int w, int h) {
     return f;
 }
 
+// Smooth warm (red/orange) or cool (blue/teal) scene; the two share no colours.
+static Frame makeScene(int w, int h, bool warm) {
+    Frame f; f.w = w; f.h = h; f.bgr.resize((size_t)w * h * 3);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const int a = w > 1 ? x * 255 / (w - 1) : 0;
+            const int b = h > 1 ? y * 255 / (h - 1) : 0;
+            uint8_t* p = &f.bgr[((size_t)y * w + x) * 3];
+            if (warm) { p[0] = (uint8_t)(b / 6); p[1] = (uint8_t)(a / 2); p[2] = (uint8_t)(160 + b * 95 / 255); }
+            else { p[0] = (uint8_t)(160 + a * 95 / 255); p[1] = (uint8_t)(60 + b / 2); p[2] = (uint8_t)(a / 8); }
+        }
+    return f;
+}
+
 struct GoldenCase {
     const char* name;
     std::vector<Frame> frames;
+    std::vector<Frame> samples; // palette samples, GIFENC_PALETTE_GLOBAL cases only
     EncodeOptions opt;
 };
+
+static EncodeOptions caseOptions(const GoldenCase& c) {
+    EncodeOptions opt = c.opt;
+    if (!c.samples.empty()) opt.paletteSamples = &c.samples;
+    return opt;
+}
 
 static std::vector<GoldenCase> goldenCases() {
     std::vector<GoldenCase> cases;
@@ -351,12 +386,47 @@ static std::vector<GoldenCase> goldenCases() {
     c.frames.push_back(makeKeyed(40, 30)); c.frames.push_back(makeGradient(40, 30));
     cases.push_back(c);
 
+    // Shared palette: first-frame fallback, samples, a reservoir overflow, and dithering.
+    c = GoldenCase(); c.name = "global_noise_33x17_3frames"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.frames.push_back(makeNoise(33, 17, 1)); c.frames.push_back(makeNoise(33, 17, 2));
+    c.frames.push_back(makeNoise(33, 17, 3));
+    cases.push_back(c);
+
+    c = GoldenCase(); c.name = "global_samples_scenes_48x40"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.samples.push_back(makeScene(48, 40, true)); c.samples.push_back(makeScene(23, 11, false));
+    c.frames.push_back(makeScene(48, 40, true)); c.frames.push_back(makeScene(48, 40, false));
+    cases.push_back(c);
+
+    c = GoldenCase(); c.name = "global_samples_reservoir_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    for (uint32_t seed = 1; seed <= 3; seed++) c.samples.push_back(makeNoise(512, 256, seed)); // > 2^18 pixels
+    c.frames.push_back(makeNoise(40, 30, 9)); c.frames.push_back(makeGradient(40, 30));
+    cases.push_back(c);
+
+    // Fewer samples than frame pixels: training lowers the quality factor (to 1 here).
+    c = GoldenCase(); c.name = "global_small_samples_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.samples.push_back(makeScene(20, 10, false));
+    c.frames.push_back(makeScene(40, 30, true)); c.frames.push_back(makeScene(40, 30, false));
+    cases.push_back(c);
+
+    // 500 sampled pixels for 1200-pixel frames: the factor drops from 10 to 4 (rounded down).
+    c = GoldenCase(); c.name = "global_mid_factor_samples_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.samples.push_back(makeScene(25, 20, false));
+    c.frames.push_back(makeScene(40, 30, true)); c.frames.push_back(makeScene(40, 30, false));
+    cases.push_back(c);
+
+    c = GoldenCase(); c.name = "global_fs_keyed_samples_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.opt.dither = GIFENC_DITHER_FLOYD_STEINBERG; c.opt.transparent = 0x00FF00;
+    c.samples.push_back(makeKeyed(40, 30)); c.samples.push_back(makeNoise(40, 30, 6));
+    c.frames.push_back(makeKeyed(40, 30)); c.frames.push_back(makeNoise(40, 30, 6));
+    cases.push_back(c);
+
     return cases;
 }
 
 #ifndef GIFENC_PRINT_GOLDEN
-// FNV-1a hashes of the default (no dither) output produced by the encoder at commit
-// ede3d12, before any dithering support. Default output must stay byte-identical.
+// FNV-1a hashes of each golden case. The default-mode entries were produced by the encoder
+// at commit ede3d12, before any dithering support, and must stay byte-identical; the
+// global_* entries pin GIFENC_PALETTE_GLOBAL output, including the sample reservoir.
 struct GoldenHash { const char* name; uint64_t hash; };
 static const GoldenHash kGoldenHashes[] = {
 #include "golden_hashes.inc"
@@ -370,7 +440,7 @@ static void testGoldenDefaultOutput() {
     CHECK(cases.size() == count);
     for (size_t i = 0; i < cases.size() && i < count; i++) {
         Bytes gif;
-        CHECK(encodeFrames(cases[i].frames, cases[i].opt, &gif));
+        CHECK(encodeFrames(cases[i].frames, caseOptions(cases[i]), &gif));
         CHECK(strcmp(cases[i].name, kGoldenHashes[i].name) == 0);
         if (fnv1a(gif) != kGoldenHashes[i].hash) {
             fprintf(stderr, "golden mismatch: %s\n", cases[i].name);
@@ -502,11 +572,12 @@ static void testFrameLargerThanSize() {
     CHECK(maxErr <= 8);
 }
 
-static void testDeterminismAcrossThreads(int dither) {
+static void testDeterminismAcrossThreads(int dither, int paletteMode = -1,
+                                         const std::vector<Frame>* samples = NULL) {
     std::vector<Frame> frames;
     frames.push_back(makeNoise(48, 40, 11));
     frames.push_back(makeGradient(48, 40));
-    EncodeOptions opt; opt.dither = dither;
+    EncodeOptions opt; opt.dither = dither; opt.paletteMode = paletteMode; opt.paletteSamples = samples;
     Bytes a, b, t1, t2;
     CHECK(encodeFrames(frames, opt, &a));
     CHECK(encodeFrames(frames, opt, &b));
@@ -882,12 +953,408 @@ static void testWriteFailures() {
 }
 #endif
 
+#ifndef GIFENC_PRINT_GOLDEN
+// -------------------- Shared (global) palette --------------------
+
+// Gradient with a small square that moves 5 px right per frame; everything else is static.
+static Frame makeMovingSquare(int w, int h, int t) {
+    Frame f = makeGradient(w, h);
+    for (int y = 0; y < 6; y++)
+        for (int x = 0; x < 6; x++) {
+            uint8_t* p = &f.bgr[((size_t)(h / 3 + y) * w + (4 + 5 * t + x)) * 3];
+            p[0] = 40; p[1] = 220; p[2] = 250;
+        }
+    return f;
+}
+
+static bool encodeAndDecode(const std::vector<Frame>& frames, const EncodeOptions& opt, DecodedGif* d) {
+    Bytes gif;
+    return encodeFrames(frames, opt, &gif) && decodeGif(gif, d) && d->frames.size() == frames.size();
+}
+
+static void testGlobalPaletteStructure() {
+    std::vector<Frame> frames;
+    frames.push_back(makeGradient(30, 20));
+    frames.push_back(makeNoise(30, 20, 3));
+    frames.push_back(makeChecker(30, 20));
+    const int dithers[] = { GIFENC_DITHER_NONE, GIFENC_DITHER_FLOYD_STEINBERG };
+    for (int k = 0; k < 2; k++) {
+        EncodeOptions opt;
+        opt.paletteMode = GIFENC_PALETTE_GLOBAL; opt.dither = dithers[k]; opt.delayMs = 60; opt.repeat = 1;
+        DecodedGif d;
+        CHECK(encodeAndDecode(frames, opt, &d));
+        if (d.frames.size() != frames.size()) continue;
+        CHECK(d.globalTable && d.width == 30 && d.height == 20 && d.loop == 1);
+        for (size_t i = 0; i < d.frames.size(); i++) {
+            CHECK(!d.frames[i].localTable);
+            CHECK(d.frames[i].w == 30 && d.frames[i].h == 20 && d.frames[i].delay == 6);
+            CHECK(d.frames[i].palette.size() == 768 && d.frames[i].palette == d.frames[0].palette);
+        }
+    }
+
+    // Default mode: the first frame uses the global table, later frames carry local tables.
+    DecodedGif d;
+    CHECK(encodeAndDecode(frames, EncodeOptions(), &d));
+    for (size_t i = 0; i < d.frames.size(); i++) CHECK(d.frames[i].localTable == (i > 0));
+}
+
+// Without samples the shared palette is the first frame's own palette, so a single frame
+// encodes exactly as in the default mode; selecting LOCAL explicitly changes nothing.
+static void testGlobalPaletteDefaultsAndFirstFrame() {
+    for (int dither = 0; dither <= 1; dither++) {
+        std::vector<Frame> one(1, makeGradient(64, 48));
+        EncodeOptions local, global;
+        local.dither = global.dither = dither;
+        global.paletteMode = GIFENC_PALETTE_GLOBAL;
+        Bytes a, b;
+        CHECK(encodeFrames(one, local, &a));
+        CHECK(encodeFrames(one, global, &b));
+        CHECK(a == b);
+    }
+    std::vector<GoldenCase> cases = goldenCases();
+    for (size_t i = 0; i < cases.size(); i++) {
+        if (cases[i].opt.paletteMode >= 0) continue; // default-mode cases only
+        EncodeOptions explicitLocal = cases[i].opt;
+        explicitLocal.paletteMode = GIFENC_PALETTE_LOCAL;
+        Bytes a, b;
+        CHECK(encodeFrames(cases[i].frames, cases[i].opt, &a));
+        CHECK(encodeFrames(cases[i].frames, explicitLocal, &b));
+        CHECK(a == b);
+    }
+}
+
+// With a fixed palette and no dithering, unchanged input pixels keep the same index.
+static void testGlobalPaletteStaticPixelsStable() {
+    const int w = 64, h = 48, n = 8;
+    std::vector<Frame> frames;
+    for (int t = 0; t < n; t++) frames.push_back(makeMovingSquare(w, h, t));
+    EncodeOptions opt; opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    DecodedGif d;
+    CHECK(encodeAndDecode(frames, opt, &d));
+    if (d.frames.size() != frames.size()) return;
+    long staticPixels = 0, changed = 0;
+    for (int t = 1; t < n; t++)
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            if (memcmp(&frames[t].bgr[i * 3], &frames[t - 1].bgr[i * 3], 3) != 0) continue;
+            staticPixels++;
+            if (d.frames[t].indices[i] != d.frames[t - 1].indices[i]) changed++;
+        }
+    CHECK(staticPixels > (long)(n - 1) * w * h / 2);
+    CHECK(changed == 0);
+}
+
+// Floyd-Steinberg on the shared palette still reduces banding on every frame.
+static void testGlobalPaletteDither() {
+    const int w = 256, h = 128;
+    std::vector<Frame> frames(2, makeGradient(w, h));
+    for (size_t i = 0; i < frames[1].bgr.size(); i += 3) frames[1].bgr[i] = (uint8_t)(frames[1].bgr[i] / 2);
+    EncodeOptions none, fs;
+    none.paletteMode = fs.paletteMode = GIFENC_PALETTE_GLOBAL;
+    fs.dither = GIFENC_DITHER_FLOYD_STEINBERG;
+    DecodedGif dn, df;
+    CHECK(encodeAndDecode(frames, none, &dn));
+    CHECK(encodeAndDecode(frames, fs, &df));
+    if (dn.frames.size() != 2 || df.frames.size() != 2) return;
+    for (int t = 0; t < 2; t++) {
+        const Bytes plain = frameToBgr(dn.frames[t]), dithered = frameToBgr(df.frames[t]);
+        const double blurNone = psnr(frames[t].bgr, plain, w, h, 2);
+        const double blurFs = psnr(frames[t].bgr, dithered, w, h, 2);
+        if (blurFs <= blurNone + 1.0) fprintf(stderr, "global dither frame %d: blur none %.2f fs %.2f\n", t, blurNone, blurFs);
+        CHECK(blurFs > blurNone + 1.0);
+    }
+}
+
+static double meanPsnr(const std::vector<Frame>& frames, const DecodedGif& d, size_t from, size_t to) {
+    double sum = 0;
+    for (size_t i = from; i < to; i++) sum += psnr(frames[i].bgr, frameToBgr(d.frames[i]), frames[i].w, frames[i].h, 0);
+    return sum / (double)(to - from);
+}
+
+// Training on samples of both scenes keeps quality after a scene cut, whereas the
+// first-frame fallback only knows the first scene.
+static void testGlobalPaletteSamples() {
+    const int w = 48, h = 40;
+    std::vector<Frame> frames;
+    frames.push_back(makeScene(w, h, true));
+    frames.push_back(makeScene(w, h, true));
+    frames.push_back(makeScene(w, h, false));
+    frames.push_back(makeScene(w, h, false));
+    std::vector<Frame> samples;
+    samples.push_back(makeScene(w, h, true));
+    samples.push_back(makeScene(w, h, false));
+    std::vector<Frame> otherSize; // samples need not match the frame size
+    otherSize.push_back(makeScene(23, 11, true));
+    otherSize.push_back(makeScene(23, 11, false));
+
+    EncodeOptions plain, sampled, sampledOther;
+    plain.paletteMode = sampled.paletteMode = sampledOther.paletteMode = GIFENC_PALETTE_GLOBAL;
+    sampled.paletteSamples = &samples;
+    sampledOther.paletteSamples = &otherSize;
+    DecodedGif dp, ds, dz;
+    CHECK(encodeAndDecode(frames, plain, &dp));
+    CHECK(encodeAndDecode(frames, sampled, &ds));
+    CHECK(encodeAndDecode(frames, sampledOther, &dz));
+    if (dp.frames.size() != 4 || ds.frames.size() != 4 || dz.frames.size() != 4) return;
+    const double coolPlain = meanPsnr(frames, dp, 2, 4);
+    const double coolSampled = meanPsnr(frames, ds, 2, 4);
+    const double warmSampled = meanPsnr(frames, ds, 0, 2);
+    const double coolOther = meanPsnr(frames, dz, 2, 4);
+    if (coolSampled < coolPlain + 10.0 || coolSampled < 28.0 || warmSampled < 28.0 || coolOther < coolPlain + 10.0) {
+        fprintf(stderr, "palette samples: cool plain %.2f sampled %.2f other-size %.2f, warm sampled %.2f\n",
+                coolPlain, coolSampled, coolOther, warmSampled);
+    }
+    CHECK(coolSampled >= coolPlain + 10.0);
+    CHECK(coolSampled >= 28.0);
+    CHECK(warmSampled >= 28.0);
+    CHECK(coolOther >= coolPlain + 10.0);
+    for (size_t i = 0; i < ds.frames.size(); i++) CHECK(!ds.frames[i].localTable);
+}
+
+// More samples than the reservoir holds exercise the replacement path deterministically.
+static void testGlobalPaletteLargeReservoir() {
+    std::vector<Frame> samples;
+    for (uint32_t s = 1; s <= 3; s++) samples.push_back(makeNoise(512, 256, s)); // 393216 pixels
+    std::vector<Frame> frames(1, makeNoise(40, 30, 9));
+    EncodeOptions opt; opt.paletteMode = GIFENC_PALETTE_GLOBAL; opt.paletteSamples = &samples;
+    Bytes a, b;
+    CHECK(encodeFrames(frames, opt, &a));
+    CHECK(encodeFrames(frames, opt, &b));
+    CHECK(!a.empty() && a == b);
+    DecodedGif d;
+    CHECK(decodeGif(a, &d) && d.frames.size() == 1);
+}
+
+static void testGlobalPaletteTransparency() {
+    const int w = 40, h = 30;
+    std::vector<Frame> frames;
+    frames.push_back(makeKeyed(w, h));
+    frames.push_back(makeGradient(w, h));
+    frames.push_back(makeKeyed(w, h));
+    for (int dither = 0; dither <= 1; dither++) {
+        EncodeOptions opt;
+        opt.paletteMode = GIFENC_PALETTE_GLOBAL; opt.transparent = 0x00FF00; opt.dither = dither;
+        DecodedGif d;
+        CHECK(encodeAndDecode(frames, opt, &d));
+        if (d.frames.size() != frames.size()) continue;
+        for (size_t f = 0; f < d.frames.size(); f++) {
+            const DecodedFrame& fr = d.frames[f];
+            CHECK(fr.transparent >= 0 && !fr.localTable);
+            CHECK(fr.dispose == 2);
+            int keyMisses = 0, wrongTransparent = 0;
+            for (size_t i = 0; i < fr.indices.size(); i++) {
+                const uint8_t* p = &frames[f].bgr[i * 3];
+                const bool key = p[0] == 0 && p[1] == 255 && p[2] == 0;
+                if (key && fr.indices[i] != fr.transparent) keyMisses++;
+                if (!key && fr.indices[i] == fr.transparent) wrongTransparent++;
+            }
+            CHECK(keyMisses == 0);
+            // Only dithering reserves the transparent index for key pixels.
+            if (dither) CHECK(wrongTransparent == 0);
+        }
+    }
+}
+
+static void testPaletteModeArguments() {
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    uint8_t px[2 * 2 * 3] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
+
+    CHECK(e->paletteMode == GIFENC_PALETTE_LOCAL);
+    CHECK(GifEncoder_setPaletteMode(NULL, GIFENC_PALETTE_GLOBAL) == 0);
+    CHECK(GifEncoder_setPaletteMode(e, 2) == 0);
+    CHECK(GifEncoder_setPaletteMode(e, -1) == 0);
+    CHECK(e->paletteMode == GIFENC_PALETTE_LOCAL);
+    CHECK(GifEncoder_addPaletteSample(e, px, 2, 2) == 0); // LOCAL mode takes no samples
+
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_addPaletteSample(NULL, px, 2, 2) == 0);
+    CHECK(GifEncoder_addPaletteSample(e, NULL, 2, 2) == 0);
+    CHECK(GifEncoder_addPaletteSample(e, px, 0, 2) == 0);
+    CHECK(GifEncoder_addPaletteSample(e, px, 2, -1) == 0);
+    CHECK(GifEncoder_addPaletteSample(e, px, 70000, 1) == 0);
+    CHECK(GifEncoder_addPaletteSample(e, px, 40000, 40000) == 0);
+    CHECK(e->paletteSamples == NULL);
+    CHECK(GifEncoder_addPaletteSample(e, px, 2, 2) == 1); // allowed before the stream starts
+    CHECK(e->paletteSamples != NULL);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_LOCAL) == 1); // discards samples
+    CHECK(e->paletteSamples == NULL);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+
+    FILE* f = tmpfile();
+    CHECK(f != NULL);
+    if (!f) { GifEncoder_destroy(e); return; }
+    CHECK(GifEncoder_startStream(e, f) == 1);
+    CHECK(GifEncoder_addPaletteSample(e, px, 2, 2) == 1);
+    CHECK(GifEncoder_addFrame(e, px, 0, 2) == 0);                    // failed frame: nothing fixed yet
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(e->paletteSamples != NULL);
+    CHECK(GifEncoder_addFrame(e, px, 2, 2) == 1);
+    CHECK(e->paletteSamples == NULL && e->globalPalette != NULL); // samples consumed
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_LOCAL) == 0);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 0);
+    CHECK(GifEncoder_addPaletteSample(e, px, 2, 2) == 0);
+    CHECK(GifEncoder_addFrame(e, px, 2, 2) == 1);
+    CHECK(GifEncoder_finish(e) == 1);
+    CHECK(e->paletteMode == GIFENC_PALETTE_GLOBAL); // the mode persists like other settings
+    CHECK(e->paletteSamples == NULL && e->globalPalette == NULL);
+    Bytes gif;
+    CHECK(readStream(f, &gif));
+    fclose(f);
+    DecodedGif d;
+    CHECK(decodeGif(gif, &d) && d.frames.size() == 2);
+    if (d.frames.size() == 2) CHECK(!d.frames[1].localTable);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_LOCAL) == 1); // a new stream may change it
+    GifEncoder_destroy(e);
+
+    // Destroying an encoder that still holds samples releases them (checked by sanitizers).
+    e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_addPaletteSample(e, px, 2, 2) == 1);
+    GifEncoder_destroy(e);
+}
+
+// Streams frames on an existing encoder with the settings encodeFrames uses by default.
+static bool streamOnEncoder(GifEncoder* e, const std::vector<Frame>& frames,
+                            const std::vector<Frame>* samples, Bytes* out) {
+    FILE* f = tmpfile();
+    if (!f) return false;
+    bool ok = GifEncoder_startStream(e, f) == 1;
+    for (size_t i = 0; ok && samples && i < samples->size(); i++)
+        ok = GifEncoder_addPaletteSample(e, &(*samples)[i].bgr[0], (*samples)[i].w, (*samples)[i].h) == 1;
+    for (size_t i = 0; ok && i < frames.size(); i++) {
+        Bytes copy(frames[i].bgr);
+        ok = GifEncoder_addFrame(e, &copy[0], frames[i].w, frames[i].h) == 1;
+    }
+    ok = (GifEncoder_finish(e) == 1) && ok;
+    ok = ok && readStream(f, out);
+    fclose(f);
+    return ok;
+}
+
+// finish() discards the samples and the shared palette, so a reused encoder starts fresh.
+static void testGlobalPaletteReuseAfterFinish() {
+    std::vector<Frame> frames;
+    frames.push_back(makeScene(32, 24, true));
+    frames.push_back(makeScene(32, 24, false));
+    std::vector<Frame> samples(1, makeScene(32, 24, false));
+    EncodeOptions withSamples, without;
+    withSamples.paletteMode = without.paletteMode = GIFENC_PALETTE_GLOBAL;
+    withSamples.paletteSamples = &samples;
+    Bytes expect1, expect2;
+    CHECK(encodeFrames(frames, withSamples, &expect1));
+    CHECK(encodeFrames(frames, without, &expect2));
+    CHECK(expect1 != expect2);
+
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    GifEncoder_setDelay(e, 100);
+    GifEncoder_setRepeat(e, 0);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    Bytes s1, s2;
+    CHECK(streamOnEncoder(e, frames, &samples, &s1));
+    CHECK(streamOnEncoder(e, frames, NULL, &s2));
+    CHECK(s1 == expect1);
+    CHECK(s2 == expect2);
+    GifEncoder_destroy(e);
+}
+
+// finish() on an encoder whose stream never started still discards collected samples.
+static void testFinishWithoutStreamDiscardsSamples() {
+    std::vector<Frame> frames;
+    frames.push_back(makeScene(32, 24, true));
+    frames.push_back(makeScene(32, 24, false));
+    std::vector<Frame> stale(1, makeScene(32, 24, true));
+    std::vector<Frame> fresh(1, makeScene(32, 24, false));
+    EncodeOptions opt; opt.paletteMode = GIFENC_PALETTE_GLOBAL; opt.paletteSamples = &fresh;
+    Bytes expected;
+    CHECK(encodeFrames(frames, opt, &expected));
+
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    GifEncoder_setDelay(e, 100);
+    GifEncoder_setRepeat(e, 0);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_addPaletteSample(e, &stale[0].bgr[0], stale[0].w, stale[0].h) == 1);
+    CHECK(GifEncoder_startFile(e, "/nonexistent-gifencoder-dir/out.gif") == 0);
+    CHECK(GifEncoder_finish(e) == 0);
+    CHECK(e->paletteSamples == NULL && e->globalPalette == NULL);
+    CHECK(e->paletteMode == GIFENC_PALETTE_GLOBAL);
+    Bytes got;
+    CHECK(streamOnEncoder(e, frames, &fresh, &got));
+    CHECK(got == expected);
+    GifEncoder_destroy(e);
+}
+
+// The low-level GifEncoder_analyzePixels path trains the same shared palette as addFrame
+// and fixes it for the rest of the stream.
+static void testGlobalPaletteAnalyzePixels() {
+    const int w = 24, h = 18;
+    std::vector<Frame> samples;
+    samples.push_back(makeScene(w, h, true));
+    samples.push_back(makeScene(w, h, false));
+    std::vector<Frame> frames(1, makeNoise(w, h, 4));
+    EncodeOptions opt; opt.paletteMode = GIFENC_PALETTE_GLOBAL; opt.paletteSamples = &samples;
+    Bytes gif;
+    CHECK(encodeFrames(frames, opt, &gif));
+    DecodedGif d;
+    CHECK(decodeGif(gif, &d) && d.frames.size() == 1);
+    if (d.frames.size() != 1) return;
+
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    GifEncoder_setSize(e, w, h);
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    for (size_t i = 0; i < samples.size(); i++)
+        CHECK(GifEncoder_addPaletteSample(e, &samples[i].bgr[0], w, h) == 1);
+    for (int pass = 0; pass < 2; pass++) {
+        const Frame& f = pass == 0 ? frames[0] : samples[1];
+        e->pixels = (uint8_t*)malloc(f.bgr.size());
+        CHECK(e->pixels != NULL);
+        if (!e->pixels) break;
+        memcpy(e->pixels, &f.bgr[0], f.bgr.size());
+        GifEncoder_analyzePixels(e);
+        CHECK(e->pixels == NULL && e->indexedPixels != NULL && e->colorTab != NULL);
+        CHECK(e->globalPalette != NULL && e->paletteSamples == NULL);
+        if (!e->colorTab || !e->indexedPixels) break;
+        CHECK(memcmp(e->colorTab, &d.frames[0].palette[0], 768) == 0); // same palette both passes
+        if (pass == 0) CHECK(memcmp(e->indexedPixels, &d.frames[0].indices[0], (size_t)w * h) == 0);
+    }
+    CHECK(GifEncoder_addPaletteSample(e, &samples[0].bgr[0], w, h) == 0); // palette already fixed
+    GifEncoder_destroy(e);
+}
+
+static void testGlobalPalette() {
+    testGlobalPaletteStructure();
+    testGlobalPaletteDefaultsAndFirstFrame();
+    testGlobalPaletteStaticPixelsStable();
+    testGlobalPaletteDither();
+    testGlobalPaletteSamples();
+    testGlobalPaletteLargeReservoir();
+    testGlobalPaletteTransparency();
+    testPaletteModeArguments();
+    testGlobalPaletteReuseAfterFinish();
+    testFinishWithoutStreamDiscardsSamples();
+    testGlobalPaletteAnalyzePixels();
+    std::vector<Frame> samples;
+    samples.push_back(makeScene(24, 16, true));
+    samples.push_back(makeNoise(40, 30, 5));
+    testDeterminismAcrossThreads(-1, GIFENC_PALETTE_GLOBAL, &samples);
+    testDeterminismAcrossThreads(GIFENC_DITHER_FLOYD_STEINBERG, GIFENC_PALETTE_GLOBAL, NULL);
+}
+#endif
+
 #ifdef GIFENC_PRINT_GOLDEN
 int main() {
     std::vector<GoldenCase> cases = goldenCases();
     for (size_t i = 0; i < cases.size(); i++) {
         Bytes gif;
-        if (!encodeFrames(cases[i].frames, cases[i].opt, &gif)) return 1;
+        if (!encodeFrames(cases[i].frames, caseOptions(cases[i]), &gif)) return 1;
         printf("    { \"%s\", 0x%016llxULL },\n", cases[i].name, (unsigned long long)fnv1a(gif));
     }
     return 0;
@@ -910,6 +1377,7 @@ int main() {
     testFrameSizePredicate();
     testCropPadModes();
     testWriteFailures();
+    testGlobalPalette();
 
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);
