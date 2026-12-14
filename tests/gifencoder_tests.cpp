@@ -286,6 +286,19 @@ struct EncodeOptions {
           transparentReserve(-1), dispose(-1) {}
 };
 
+// Reorders a BGR buffer (the internal/decoded representation used by the fixtures and the
+// decoder) into the RGBA input the encoder now takes. Alpha is opaque and ignored.
+static Bytes bgrToRgba(const Bytes& bgr) {
+    Bytes out(bgr.size() / 3 * 4);
+    for (size_t i = 0, j = 0; i + 3 <= bgr.size(); i += 3, j += 4) {
+        out[j] = bgr[i + 2];     // R
+        out[j + 1] = bgr[i + 1]; // G
+        out[j + 2] = bgr[i];     // B
+        out[j + 3] = 255;        // A (ignored)
+    }
+    return out;
+}
+
 static bool readStream(FILE* f, Bytes* out) {
     if (fseek(f, 0, SEEK_END) != 0) return false;
     long size = ftell(f);
@@ -318,12 +331,13 @@ static bool encodeFrames(const std::vector<Frame>& frames, const EncodeOptions& 
     if (opt.paletteMode >= 0) ok = ok && GifEncoder_setPaletteMode(e, opt.paletteMode) == 1;
     for (size_t i = 0; ok && opt.paletteSamples && i < opt.paletteSamples->size(); i++) {
         const Frame& sf = (*opt.paletteSamples)[i];
-        ok = GifEncoder_addPaletteSample(e, &sf.bgr[0], sf.w, sf.h) == 1;
+        Bytes rgba = bgrToRgba(sf.bgr);
+        ok = GifEncoder_addPaletteSample(e, &rgba[0], sf.w, sf.h) == 1;
     }
 #endif
     for (size_t i = 0; ok && i < frames.size(); i++) {
-        Bytes copy(frames[i].bgr); // the API takes a non-const pointer
-        ok = GifEncoder_addFrame(e, copy.empty() ? NULL : &copy[0], frames[i].w, frames[i].h) == 1;
+        Bytes rgba = bgrToRgba(frames[i].bgr); // the API takes a non-const RGBA pointer
+        ok = GifEncoder_addFrame(e, rgba.empty() ? NULL : &rgba[0], frames[i].w, frames[i].h) == 1;
     }
     ok = (GifEncoder_finish(e) == 1) && ok;
     ok = ok && readStream(f, out);
@@ -588,7 +602,7 @@ static void testInvalidArguments() {
     GifEncoder* e = GifEncoder_create();
     CHECK(e != NULL);
     if (!e) return;
-    uint8_t px[3] = { 1, 2, 3 };
+    uint8_t px[4] = { 1, 2, 3, 255 };
 
     CHECK(GifEncoder_addFrame(NULL, px, 1, 1) == 0);
     CHECK(GifEncoder_addFrame(e, px, 1, 1) == 0); // not started
@@ -951,9 +965,10 @@ static void testWriteFailureBeforeAnyFrame() {
     CHECK(e != NULL);
     if (e) {
         Frame fr = makeGradient(8, 8);
+        Bytes rgba = bgrToRgba(fr.bgr);
         CHECK(GifEncoder_startStream(e, f) == 1);
-        CHECK(GifEncoder_addFrame(e, &fr.bgr[0], 8, 8) == 0);
-        CHECK(GifEncoder_addFrame(e, &fr.bgr[0], 8, 8) == 0);
+        CHECK(GifEncoder_addFrame(e, &rgba[0], 8, 8) == 0);
+        CHECK(GifEncoder_addFrame(e, &rgba[0], 8, 8) == 0);
         CHECK(GifEncoder_finish(e) == 0);
         GifEncoder_destroy(e);
     }
@@ -1004,7 +1019,7 @@ static void testWriteFailureAfterFrame(const Frame& fr) {
     GifEncoder* e = GifEncoder_create();
     CHECK(e != NULL);
     if (e) {
-        Bytes px(fr.bgr);
+        Bytes px = bgrToRgba(fr.bgr);
         CHECK(GifEncoder_startStream(e, p.stream) == 1);
         CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 1);
         breakPipe(&p);
@@ -1027,7 +1042,7 @@ static void testBufferedWriteFailureAtFinish(const Frame& fr) {
     GifEncoder* e = GifEncoder_create();
     CHECK(e != NULL);
     if (e) {
-        Bytes px(fr.bgr);
+        Bytes px = bgrToRgba(fr.bgr);
         CHECK(GifEncoder_startStream(e, p.stream) == 1);
         CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 1);
         CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 1);
@@ -1247,7 +1262,8 @@ static void testPaletteModeArguments() {
     GifEncoder* e = GifEncoder_create();
     CHECK(e != NULL);
     if (!e) return;
-    uint8_t px[2 * 2 * 3] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
+    uint8_t px[2 * 2 * 4] = { 10, 20, 30, 255, 40, 50, 60, 255,
+                              70, 80, 90, 255, 100, 110, 120, 255 };
 
     CHECK(e->paletteMode == GIFENC_PALETTE_LOCAL);
     CHECK(GifEncoder_setPaletteMode(NULL, GIFENC_PALETTE_GLOBAL) == 0);
@@ -1311,11 +1327,13 @@ static bool streamOnEncoder(GifEncoder* e, const std::vector<Frame>& frames,
     FILE* f = tmpfile();
     if (!f) return false;
     bool ok = GifEncoder_startStream(e, f) == 1;
-    for (size_t i = 0; ok && samples && i < samples->size(); i++)
-        ok = GifEncoder_addPaletteSample(e, &(*samples)[i].bgr[0], (*samples)[i].w, (*samples)[i].h) == 1;
+    for (size_t i = 0; ok && samples && i < samples->size(); i++) {
+        Bytes rgba = bgrToRgba((*samples)[i].bgr);
+        ok = GifEncoder_addPaletteSample(e, &rgba[0], (*samples)[i].w, (*samples)[i].h) == 1;
+    }
     for (size_t i = 0; ok && i < frames.size(); i++) {
-        Bytes copy(frames[i].bgr);
-        ok = GifEncoder_addFrame(e, &copy[0], frames[i].w, frames[i].h) == 1;
+        Bytes rgba = bgrToRgba(frames[i].bgr);
+        ok = GifEncoder_addFrame(e, &rgba[0], frames[i].w, frames[i].h) == 1;
     }
     ok = (GifEncoder_finish(e) == 1) && ok;
     ok = ok && readStream(f, out);
@@ -1368,7 +1386,8 @@ static void testFinishWithoutStreamDiscardsSamples() {
     GifEncoder_setDelay(e, 100);
     GifEncoder_setRepeat(e, 0);
     CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
-    CHECK(GifEncoder_addPaletteSample(e, &stale[0].bgr[0], stale[0].w, stale[0].h) == 1);
+    Bytes staleRgba = bgrToRgba(stale[0].bgr);
+    CHECK(GifEncoder_addPaletteSample(e, &staleRgba[0], stale[0].w, stale[0].h) == 1);
     CHECK(GifEncoder_startFile(e, "/nonexistent-gifencoder-dir/out.gif") == 0);
     CHECK(GifEncoder_finish(e) == 0);
     CHECK(e->paletteSamples == NULL && e->globalPalette == NULL);
@@ -1399,8 +1418,10 @@ static void testGlobalPaletteAnalyzePixels() {
     if (!e) return;
     GifEncoder_setSize(e, w, h);
     CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
-    for (size_t i = 0; i < samples.size(); i++)
-        CHECK(GifEncoder_addPaletteSample(e, &samples[i].bgr[0], w, h) == 1);
+    for (size_t i = 0; i < samples.size(); i++) {
+        Bytes rgba = bgrToRgba(samples[i].bgr);
+        CHECK(GifEncoder_addPaletteSample(e, &rgba[0], w, h) == 1);
+    }
     for (int pass = 0; pass < 2; pass++) {
         const Frame& f = pass == 0 ? frames[0] : samples[1];
         e->pixels = (uint8_t*)malloc(f.bgr.size());
@@ -1414,7 +1435,8 @@ static void testGlobalPaletteAnalyzePixels() {
         CHECK(memcmp(e->colorTab, &d.frames[0].palette[0], 768) == 0); // same palette both passes
         if (pass == 0) CHECK(memcmp(e->indexedPixels, &d.frames[0].indices[0], (size_t)w * h) == 0);
     }
-    CHECK(GifEncoder_addPaletteSample(e, &samples[0].bgr[0], w, h) == 0); // palette already fixed
+    Bytes rgba0 = bgrToRgba(samples[0].bgr);
+    CHECK(GifEncoder_addPaletteSample(e, &rgba0[0], w, h) == 0); // palette already fixed
     GifEncoder_destroy(e);
 }
 
@@ -1552,8 +1574,9 @@ static void testFrameDiffArguments() {
     CHECK(f != NULL);
     if (f) {
         Frame fr = makeGradient(8, 6);
+        Bytes rgba = bgrToRgba(fr.bgr);
         CHECK(GifEncoder_startStream(e, f) == 1);
-        CHECK(GifEncoder_addFrame(e, &fr.bgr[0], fr.w, fr.h) == 1);
+        CHECK(GifEncoder_addFrame(e, &rgba[0], fr.w, fr.h) == 1);
         CHECK(e->diffState != NULL);
         // Locked once a frame of the stream is written.
         CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_OFF, 0) == 0);
@@ -1825,8 +1848,8 @@ static void testFrameDiffWithTransparentColour() {
     CHECK(GifEncoder_startStream(e, f) == 1);
     for (size_t i = 0; i < moving.size(); i++) {
         GifEncoder_setTransparent(e, i == 2 ? 0x00FF00 : -1);
-        Bytes copy(moving[i].bgr);
-        CHECK(GifEncoder_addFrame(e, &copy[0], w, h) == 1);
+        Bytes rgba = bgrToRgba(moving[i].bgr);
+        CHECK(GifEncoder_addFrame(e, &rgba[0], w, h) == 1);
     }
     CHECK(GifEncoder_finish(e) == 1);
     Bytes gif;
@@ -1911,8 +1934,8 @@ static bool encodeAfterFixedPalette(const std::vector<Frame>& frames, int dither
         if (force) e->frameDiff = GIFENC_FRAMEDIFF_ON;
         ok = ok && GifEncoder_startStream(e, f) == 1;
         for (size_t i = 0; ok && i < frames.size(); i++) {
-            Bytes copy(frames[i].bgr);
-            ok = GifEncoder_addFrame(e, &copy[0], frames[i].w, frames[i].h) == 1;
+            Bytes rgba = bgrToRgba(frames[i].bgr);
+            ok = GifEncoder_addFrame(e, &rgba[0], frames[i].w, frames[i].h) == 1;
         }
         ok = (GifEncoder_finish(e) == 1) && ok;
         ok = ok && readStream(f, out);

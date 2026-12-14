@@ -17,7 +17,8 @@
 static const int kPaletteSampleCapacity = 1 << 18;
 static const uint64_t kPaletteSampleSeed = 0x9E3779B97F4A7C15ULL;
 
-// Uniform reservoir of BGR pixels drawn from every GifEncoder_addPaletteSample call.
+// Uniform reservoir of internal BGR pixels, reordered from the RGBA pixels offered to every
+// GifEncoder_addPaletteSample call.
 struct PaletteSamples {
     uint8_t* bgr;
     int count;     // pixels stored
@@ -108,9 +109,19 @@ static void releaseFrameBuffers(GifEncoder* encoder) {
     encoder->colorTab = NULL;
 }
 
-// Copies the caller's width x height frame into an encoder-owned buffer sized to the
-// encoder's dimensions, so later stages never read past the caller's frame. Frames of a
-// different size are cropped or padded with black, as in the original Java encoder.
+// Reorders `pixels` RGBA pixels into internal BGR, dropping the alpha channel.
+static inline void rgbaToBgr(uint8_t* dst, const uint8_t* src, size_t pixels) {
+    for (size_t i = 0; i < pixels; i++, dst += 3, src += 4) {
+        dst[0] = src[2]; // B
+        dst[1] = src[1]; // G
+        dst[2] = src[0]; // R
+    }
+}
+
+// Copies the caller's width x height RGBA frame into an encoder-owned BGR buffer sized to the
+// encoder's dimensions, dropping the alpha channel, so later stages never read past the
+// caller's frame. Frames of a different size are cropped or padded with black, as in the
+// original Java encoder.
 static int copyFramePixels(GifEncoder* encoder, const uint8_t* pixel, int width, int height) {
     const int dstW = encoder->width;
     const int dstH = encoder->height;
@@ -119,16 +130,17 @@ static int copyFramePixels(GifEncoder* encoder, const uint8_t* pixel, int width,
     if (width == dstW && height == dstH) {
         encoder->pixels = (uint8_t*)malloc(dstBytes);
         if (!encoder->pixels) return 0;
-        memcpy(encoder->pixels, pixel, dstBytes);
+        rgbaToBgr(encoder->pixels, pixel, (size_t)dstW * (size_t)dstH);
         return 1;
     }
 
     encoder->pixels = (uint8_t*)calloc(dstBytes, 1);
     if (!encoder->pixels) return 0;
-    const size_t rowBytes = (size_t)(width < dstW ? width : dstW) * 3;
+    const int copyW = width < dstW ? width : dstW;
     const int rows = height < dstH ? height : dstH;
     for (int y = 0; y < rows; y++) {
-        memcpy(encoder->pixels + (size_t)y * dstW * 3, pixel + (size_t)y * width * 3, rowBytes);
+        rgbaToBgr(encoder->pixels + (size_t)y * dstW * 3, pixel + (size_t)y * width * 4,
+                  (size_t)copyW);
     }
     return 1;
 }
@@ -278,13 +290,15 @@ int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int 
     encoder->paletteSamples = samples;
 
     // Algorithm R: the reservoir stays a uniform sample of every pixel offered.
-    memcpy(samples->bgr + (size_t)samples->count * 3, pixels, (size_t)fill * 3);
+    rgbaToBgr(samples->bgr + (size_t)samples->count * 3, pixels, (size_t)fill);
     samples->count += fill;
     samples->seen += (uint64_t)fill;
     for (int i = fill; i < nPix; i++) {
         const uint64_t slot = nextRandom(&samples->rng) % (samples->seen + 1);
         if (slot < (uint64_t)kPaletteSampleCapacity) {
-            memcpy(samples->bgr + (size_t)slot * 3, pixels + (size_t)i * 3, 3);
+            const uint8_t* s = pixels + (size_t)i * 4;
+            uint8_t* d = samples->bgr + (size_t)slot * 3;
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
         }
         samples->seen++;
     }
