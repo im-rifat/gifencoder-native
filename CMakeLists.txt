@@ -55,6 +55,10 @@ if(GIFENCODER_BUILD_TESTS)
     add_executable(gifencoder_tests tests/gifencoder_tests.cpp)
     target_link_libraries(gifencoder_tests PRIVATE gifencoder_static Threads::Threads)
     add_test(NAME gifencoder_tests COMMAND gifencoder_tests)
+    # A hung test fails after 300 s instead of CTest's 1500 s default. The slowest runs
+    # measured (Debug ASan/UBSan or TSan builds) take about 30 s, leaving ample headroom.
+    set(GIFENCODER_TEST_TIMEOUT 300)
+    set_tests_properties(gifencoder_tests PROPERTIES TIMEOUT ${GIFENCODER_TEST_TIMEOUT})
     # Allocation-failure tests link a private copy of the library whose malloc/calloc/
     # realloc/free calls are redirected by a force-included header (GCC/Clang only).
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
@@ -65,6 +69,7 @@ if(GIFENCODER_BUILD_TESTS)
         add_executable(gifencoder_failalloc_tests tests/failalloc_tests.cpp)
         target_link_libraries(gifencoder_failalloc_tests PRIVATE gifencoder_failalloc)
         add_test(NAME gifencoder_failalloc_tests COMMAND gifencoder_failalloc_tests)
+        set_tests_properties(gifencoder_failalloc_tests PROPERTIES TIMEOUT ${GIFENCODER_TEST_TIMEOUT})
     endif()
 endif()
 # ---------------------------------------------------------

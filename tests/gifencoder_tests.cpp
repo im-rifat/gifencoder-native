@@ -3,6 +3,7 @@
 // depend on encoder internals.
 
 #include "GifEncoder.hpp"
+#include "lzwencoder.hpp"
 #include "../src/FrameLimits.hpp"
 
 #include <stdint.h>
@@ -212,6 +213,53 @@ static Bytes frameToBgr(const DecodedFrame& f) {
     return out;
 }
 
+// Composites decoded frames as a viewer shows them: each frame is drawn at its offset over
+// the canvas, skipping its transparent index, and its disposal (0/1 keep, 2 clear to
+// transparent, 3 restore the previous canvas) is applied before the next frame. Canvases
+// are BGR, with an opacity map (0 = transparent, shown as black). Returns false if a frame
+// lies outside the logical screen.
+struct Composited {
+    std::vector<Bytes> bgr;
+    std::vector<Bytes> opaque;
+};
+
+static bool compositeGif(const DecodedGif& d, Composited* out) {
+    const size_t n = (size_t)d.width * d.height;
+    Bytes canvas(n * 3, 0), opaque(n, 0), savedCanvas, savedOpaque;
+    out->bgr.clear();
+    out->opaque.clear();
+    for (size_t i = 0; i < d.frames.size(); i++) {
+        const DecodedFrame& f = d.frames[i];
+        if (f.x + f.w > d.width || f.y + f.h > d.height) return false;
+        if (f.dispose == 3) { savedCanvas = canvas; savedOpaque = opaque; }
+        for (int y = 0; y < f.h; y++)
+            for (int x = 0; x < f.w; x++) {
+                const int index = f.indices[(size_t)y * f.w + x];
+                if (index == f.transparent) continue;
+                if ((size_t)index * 3 + 2 >= f.palette.size()) return false;
+                const size_t p = (size_t)(f.y + y) * d.width + f.x + x;
+                canvas[p * 3 + 0] = f.palette[(size_t)index * 3 + 2];
+                canvas[p * 3 + 1] = f.palette[(size_t)index * 3 + 1];
+                canvas[p * 3 + 2] = f.palette[(size_t)index * 3 + 0];
+                opaque[p] = 1;
+            }
+        out->bgr.push_back(canvas);
+        out->opaque.push_back(opaque);
+        if (f.dispose == 2) {
+            for (int y = 0; y < f.h; y++)
+                for (int x = 0; x < f.w; x++) {
+                    const size_t p = (size_t)(f.y + y) * d.width + f.x + x;
+                    memset(&canvas[p * 3], 0, 3);
+                    opaque[p] = 0;
+                }
+        } else if (f.dispose == 3) {
+            canvas = savedCanvas;
+            opaque = savedOpaque;
+        }
+    }
+    return true;
+}
+
 // -------------------- Encoding helpers --------------------
 
 struct Frame {
@@ -228,9 +276,14 @@ struct EncodeOptions {
     int sizeW, sizeH; // 0 = not set
     int paletteMode;  // -1 = not set
     const std::vector<Frame>* paletteSamples; // passed to addPaletteSample before frames
+    int frameDiff;    // -1 = not set
+    int diffTolerance;
+    int transparentReserve; // -1 = not set
+    int dispose;      // -1 = not set
     EncodeOptions()
         : delayMs(100), repeat(0), transparent(-1), quality(0), dither(-1), sizeW(0), sizeH(0),
-          paletteMode(-1), paletteSamples(NULL) {}
+          paletteMode(-1), paletteSamples(NULL), frameDiff(-1), diffTolerance(0),
+          transparentReserve(-1), dispose(-1) {}
 };
 
 static bool readStream(FILE* f, Bytes* out) {
@@ -252,10 +305,15 @@ static bool encodeFrames(const std::vector<Frame>& frames, const EncodeOptions& 
     if (opt.repeat >= 0) GifEncoder_setRepeat(e, opt.repeat);
     if (opt.transparent >= 0) GifEncoder_setTransparent(e, opt.transparent);
     if (opt.quality > 0) GifEncoder_setQuality(e, opt.quality);
+    if (opt.dispose >= 0) GifEncoder_setDispose(e, opt.dispose);
 #ifndef GIFENC_TESTS_BASELINE_API
     if (opt.dither >= 0) GifEncoder_setDither(e, opt.dither);
 #endif
     bool ok = GifEncoder_startStream(e, f) == 1;
+#ifndef GIFENC_TESTS_BASELINE_API
+    if (opt.frameDiff >= 0) ok = ok && GifEncoder_setFrameDiff(e, opt.frameDiff, opt.diffTolerance) == 1;
+    if (opt.transparentReserve >= 0) ok = ok && GifEncoder_setTransparentReserve(e, opt.transparentReserve) == 1;
+#endif
 #ifndef GIFENC_TESTS_BASELINE_API
     if (opt.paletteMode >= 0) ok = ok && GifEncoder_setPaletteMode(e, opt.paletteMode) == 1;
     for (size_t i = 0; ok && opt.paletteSamples && i < opt.paletteSamples->size(); i++) {
@@ -346,6 +404,17 @@ static Frame makeScene(int w, int h, bool warm) {
     return f;
 }
 
+// Gradient with a small square that moves 5 px right per frame; everything else is static.
+static Frame makeMovingSquare(int w, int h, int t) {
+    Frame f = makeGradient(w, h);
+    for (int y = 0; y < 6; y++)
+        for (int x = 0; x < 6; x++) {
+            uint8_t* p = &f.bgr[((size_t)(h / 3 + y) * w + (4 + 5 * t + x)) * 3];
+            p[0] = 40; p[1] = 220; p[2] = 250;
+        }
+    return f;
+}
+
 struct GoldenCase {
     const char* name;
     std::vector<Frame> frames;
@@ -420,13 +489,44 @@ static std::vector<GoldenCase> goldenCases() {
     c.frames.push_back(makeKeyed(40, 30)); c.frames.push_back(makeNoise(40, 30, 6));
     cases.push_back(c);
 
+    // Frame differencing: moving square plus a repeated (unchanged) frame.
+    c = GoldenCase(); c.name = "diff_global_moving_48x32"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.opt.frameDiff = GIFENC_FRAMEDIFF_ON;
+    for (int t = 0; t < 4; t++) c.frames.push_back(makeMovingSquare(48, 32, t));
+    c.frames.push_back(makeMovingSquare(48, 32, 3));
+    cases.push_back(c);
+
+    c = GoldenCase(); c.name = "diff_local_fs_moving_48x32"; c.opt.frameDiff = GIFENC_FRAMEDIFF_ON;
+    c.opt.dither = GIFENC_DITHER_FLOYD_STEINBERG;
+    for (int t = 0; t < 4; t++) c.frames.push_back(makeMovingSquare(48, 32, t));
+    c.frames.push_back(makeMovingSquare(48, 32, 3));
+    cases.push_back(c);
+
+    c = GoldenCase(); c.name = "diff_tolerance_noise_33x17"; c.opt.frameDiff = GIFENC_FRAMEDIFF_ON;
+    c.opt.diffTolerance = 40;
+    c.frames.push_back(makeNoise(33, 17, 1)); c.frames.push_back(makeNoise(33, 17, 2));
+    c.frames.push_back(makeGradient(33, 17));
+    cases.push_back(c);
+
+    // Reserved transparent slot, local and shared palettes.
+    c = GoldenCase(); c.name = "reserve_keyed_40x30"; c.opt.transparent = 0x00FF00;
+    c.opt.transparentReserve = 1;
+    c.frames.push_back(makeKeyed(40, 30)); c.frames.push_back(makeGradient(40, 30));
+    cases.push_back(c);
+
+    c = GoldenCase(); c.name = "reserve_global_fs_keyed_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.opt.dither = GIFENC_DITHER_FLOYD_STEINBERG; c.opt.transparent = 0x00FF00; c.opt.transparentReserve = 1;
+    c.frames.push_back(makeKeyed(40, 30)); c.frames.push_back(makeNoise(40, 30, 6));
+    cases.push_back(c);
+
     return cases;
 }
 
 #ifndef GIFENC_PRINT_GOLDEN
 // FNV-1a hashes of each golden case. The default-mode entries were produced by the encoder
 // at commit ede3d12, before any dithering support, and must stay byte-identical; the
-// global_* entries pin GIFENC_PALETTE_GLOBAL output, including the sample reservoir.
+// global_* entries pin GIFENC_PALETTE_GLOBAL output, including the sample reservoir, and the
+// diff_* and reserve_* entries pin frame differencing and the reserved transparent slot.
 struct GoldenHash { const char* name; uint64_t hash; };
 static const GoldenHash kGoldenHashes[] = {
 #include "golden_hashes.inc"
@@ -956,17 +1056,6 @@ static void testWriteFailures() {
 #ifndef GIFENC_PRINT_GOLDEN
 // -------------------- Shared (global) palette --------------------
 
-// Gradient with a small square that moves 5 px right per frame; everything else is static.
-static Frame makeMovingSquare(int w, int h, int t) {
-    Frame f = makeGradient(w, h);
-    for (int y = 0; y < 6; y++)
-        for (int x = 0; x < 6; x++) {
-            uint8_t* p = &f.bgr[((size_t)(h / 3 + y) * w + (4 + 5 * t + x)) * 3];
-            p[0] = 40; p[1] = 220; p[2] = 250;
-        }
-    return f;
-}
-
 static bool encodeAndDecode(const std::vector<Frame>& frames, const EncodeOptions& opt, DecodedGif* d) {
     Bytes gif;
     return encodeFrames(frames, opt, &gif) && decodeGif(gif, d) && d->frames.size() == frames.size();
@@ -1349,6 +1438,620 @@ static void testGlobalPalette() {
 }
 #endif
 
+#ifndef GIFENC_PRINT_GOLDEN
+// -------------------- Frame differencing and reserved transparency --------------------
+
+static bool encodeDecodeComposite(const std::vector<Frame>& frames, const EncodeOptions& opt,
+                                  DecodedGif* d, Composited* c) {
+    Bytes gif;
+    return encodeFrames(frames, opt, &gif) && decodeGif(gif, d) && d->frames.size() == frames.size() &&
+           compositeGif(*d, c);
+}
+
+static int maxChannelError(const Bytes& a, const Bytes& b) {
+    int m = 0;
+    for (size_t i = 0; i < a.size() && i < b.size(); i++) m = std::max(m, absDiff(a[i], b[i]));
+    return m;
+}
+
+// Writes a GIF by hand (one global table, LZW from the library) to check the compositor's
+// handling of offsets, transparency and disposal 1, 2 and 3 against known canvases.
+static void testCompositor() {
+    struct HandFrame { int x, y, w, h, dispose, transparent; std::vector<uint8_t> idx; };
+    const HandFrame frames[] = {
+        { 0, 0, 3, 2, 1, -1, { 1, 1, 1, 1, 1, 1 } }, // fill with colour 1, keep
+        { 1, 0, 2, 2, 3,  0, { 2, 0, 0, 2 } },       // draw 2 on a diagonal, then restore
+        { 0, 1, 2, 1, 2, -1, { 3, 3 } },             // draw 3 on the bottom-left, then clear
+        { 2, 1, 1, 1, 1,  0, { 0 } },                // fully transparent pixel
+    };
+    Bytes gif;
+    const char* sig = "GIF89a";
+    gif.insert(gif.end(), sig, sig + 6);
+    const uint8_t lsd[] = { 3, 0, 2, 0, 0xF7, 0, 0 };
+    gif.insert(gif.end(), lsd, lsd + 7);
+    for (int i = 0; i < 256; i++) { gif.push_back((uint8_t)(i * 10)); gif.push_back((uint8_t)i); gif.push_back(0); }
+    for (size_t k = 0; k < sizeof(frames) / sizeof(frames[0]); k++) {
+        const HandFrame& f = frames[k];
+        const uint8_t gce[] = { 0x21, 0xF9, 4, (uint8_t)((f.dispose << 2) | (f.transparent >= 0)), 0, 0,
+                                (uint8_t)(f.transparent >= 0 ? f.transparent : 0), 0 };
+        gif.insert(gif.end(), gce, gce + 8);
+        const uint8_t desc[] = { 0x2C, (uint8_t)f.x, 0, (uint8_t)f.y, 0, (uint8_t)f.w, 0, (uint8_t)f.h, 0, 0 };
+        gif.insert(gif.end(), desc, desc + 10);
+        LZWEncoder* lzw = LZWEncoder_init(f.w, f.h, &f.idx[0], 8);
+        CHECK(lzw != NULL);
+        if (!lzw) return;
+        size_t len = 0;
+        uint8_t* data = LZW_encode(lzw, &len);
+        LZWEncoder_free(lzw);
+        CHECK(data != NULL);
+        if (!data) return;
+        gif.insert(gif.end(), data, data + len);
+        free(data);
+    }
+    gif.push_back(0x3B);
+
+    DecodedGif d;
+    Composited c;
+    CHECK(decodeGif(gif, &d) && d.frames.size() == 4);
+    CHECK(compositeGif(d, &c));
+    if (c.bgr.size() != 4) return;
+    // Expected palette index per pixel after each frame, -1 = transparent.
+    const int expected[4][6] = {
+        { 1, 1, 1, 1, 1, 1 },
+        { 1, 2, 1, 1, 1, 2 },  // frame 1 drawn; its disposal 3 restores frame 0's canvas
+        { 1, 1, 1, 3, 3, 1 },  // frame 2 drawn; its disposal 2 clears the bottom-left two pixels
+        { 1, 1, 1, -1, -1, 1 },
+    };
+    for (int k = 0; k < 4; k++)
+        for (int p = 0; p < 6; p++) {
+            const int e = expected[k][p];
+            CHECK(c.opaque[k][p] == (e >= 0 ? 1 : 0));
+            if (e >= 0) CHECK(c.bgr[k][p * 3 + 2] == e * 10 && c.bgr[k][p * 3 + 1] == e);
+        }
+}
+
+static std::vector<Frame> movingSquareFrames(int w, int h, int n) {
+    std::vector<Frame> frames;
+    for (int t = 0; t < n; t++) frames.push_back(makeMovingSquare(w, h, t));
+    return frames;
+}
+
+// Bounding box of pixels that differ between two frames; false when they are equal.
+static bool diffBox(const Frame& a, const Frame& b, int* x, int* y, int* w, int* h) {
+    int x0 = a.w, y0 = a.h, x1 = -1, y1 = -1;
+    for (int py = 0; py < a.h; py++)
+        for (int px = 0; px < a.w; px++) {
+            const size_t i = ((size_t)py * a.w + px) * 3;
+            if (memcmp(&a.bgr[i], &b.bgr[i], 3) == 0) continue;
+            x0 = std::min(x0, px); x1 = std::max(x1, px);
+            y0 = std::min(y0, py); y1 = std::max(y1, py);
+        }
+    if (x1 < 0) return false;
+    *x = x0; *y = y0; *w = x1 - x0 + 1; *h = y1 - y0 + 1;
+    return true;
+}
+
+static void testFrameDiffArguments() {
+    CHECK(GifEncoder_setFrameDiff(NULL, GIFENC_FRAMEDIFF_ON, 0) == 0);
+    CHECK(GifEncoder_setTransparentReserve(NULL, 1) == 0);
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(e->frameDiff == GIFENC_FRAMEDIFF_OFF && e->diffTolerance == 0 && e->transparentReserve == 0);
+    CHECK(GifEncoder_setFrameDiff(e, 2, 0) == 0);
+    CHECK(GifEncoder_setFrameDiff(e, -1, 0) == 0);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, -1) == 0);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 256) == 0);
+    CHECK(e->frameDiff == GIFENC_FRAMEDIFF_OFF && e->diffTolerance == 0);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 255) == 1);
+    CHECK(e->frameDiff == GIFENC_FRAMEDIFF_ON && e->diffTolerance == 255);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 7) == 1);
+    CHECK(GifEncoder_setTransparentReserve(e, 5) == 1 && e->transparentReserve == 1);
+
+    FILE* f = tmpfile();
+    CHECK(f != NULL);
+    if (f) {
+        Frame fr = makeGradient(8, 6);
+        CHECK(GifEncoder_startStream(e, f) == 1);
+        CHECK(GifEncoder_addFrame(e, &fr.bgr[0], fr.w, fr.h) == 1);
+        CHECK(e->diffState != NULL);
+        // Locked once a frame of the stream is written.
+        CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_OFF, 0) == 0);
+        CHECK(GifEncoder_setTransparentReserve(e, 0) == 0);
+        CHECK(e->frameDiff == GIFENC_FRAMEDIFF_ON && e->diffTolerance == 7 && e->transparentReserve == 1);
+        CHECK(GifEncoder_finish(e) == 1);
+        fclose(f);
+    }
+    // Settings persist across finish(); the state of the stream does not.
+    CHECK(e->diffState == NULL);
+    CHECK(e->frameDiff == GIFENC_FRAMEDIFF_ON && e->diffTolerance == 7 && e->transparentReserve == 1);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_OFF, 0) == 1);
+    CHECK(GifEncoder_setTransparentReserve(e, 0) == 1 && e->transparentReserve == 0);
+    GifEncoder_destroy(e);
+}
+
+// With both features off (explicitly, or reserve on without a transparent colour) every
+// default-mode golden case is byte-identical.
+static void testFrameDiffOffIsDefault() {
+    std::vector<GoldenCase> cases = goldenCases();
+    for (size_t i = 0; i < cases.size(); i++) {
+        const EncodeOptions& base = cases[i].opt;
+        if (base.frameDiff >= 0 || base.transparentReserve >= 0) continue;
+        EncodeOptions off = caseOptions(cases[i]);
+        off.frameDiff = GIFENC_FRAMEDIFF_OFF;
+        if (base.transparent < 0) off.transparentReserve = 1;
+        Bytes a, b;
+        CHECK(encodeFrames(cases[i].frames, caseOptions(cases[i]), &a));
+        CHECK(encodeFrames(cases[i].frames, off, &b));
+        CHECK(a == b);
+    }
+}
+
+// Frame structure: first frame full and opaque, then the changed rectangle drawn over the
+// previous frame with unchanged pixels transparent; an unchanged frame is 1x1 transparent.
+static void testFrameDiffStructure() {
+    const int w = 48, h = 32;
+    std::vector<Frame> frames = movingSquareFrames(w, h, 4);
+    frames.push_back(frames.back());
+    for (int palette = 0; palette <= 1; palette++)
+        for (int dither = 0; dither <= 1; dither++) {
+            EncodeOptions opt;
+            opt.paletteMode = palette; opt.dither = dither; opt.frameDiff = GIFENC_FRAMEDIFF_ON;
+            opt.delayMs = 70; opt.dispose = 3; // ignored while differencing
+            DecodedGif d;
+            Composited c;
+            CHECK(encodeDecodeComposite(frames, opt, &d, &c));
+            if (d.frames.size() != frames.size()) continue;
+            CHECK(d.width == w && d.height == h);
+            for (size_t i = 0; i < d.frames.size(); i++) {
+                const DecodedFrame& f = d.frames[i];
+                CHECK(f.dispose == 1 && f.delay == 7);
+                if (i == 0) {
+                    CHECK(f.x == 0 && f.y == 0 && f.w == w && f.h == h && f.transparent < 0);
+                    continue;
+                }
+                int bx = 0, by = 0, bw = 0, bh = 0;
+                if (!diffBox(frames[i - 1], frames[i], &bx, &by, &bw, &bh)) {
+                    CHECK(f.x == 0 && f.y == 0 && f.w == 1 && f.h == 1 && !f.localTable);
+                    CHECK(f.transparent >= 0 && f.indices.size() == 1 && f.indices[0] == f.transparent);
+                    continue;
+                }
+                CHECK(f.x == bx && f.y == by && f.w == bw && f.h == bh);
+                CHECK(f.transparent >= 0);
+                CHECK(f.localTable == (palette == GIFENC_PALETTE_LOCAL));
+                // Exactly the unchanged pixels inside the rectangle are transparent.
+                int wrong = 0;
+                for (int y = 0; y < f.h; y++)
+                    for (int x = 0; x < f.w; x++) {
+                        const size_t p = ((size_t)(f.y + y) * w + f.x + x) * 3;
+                        const bool same = memcmp(&frames[i].bgr[p], &frames[i - 1].bgr[p], 3) == 0;
+                        if (same != (f.indices[(size_t)y * f.w + x] == f.transparent)) wrong++;
+                    }
+                CHECK(wrong == 0);
+            }
+            // Static pixels never change on screen, and nothing is left transparent.
+            int flicker = 0, holes = 0;
+            for (size_t i = 1; i < frames.size(); i++)
+                for (size_t p = 0; p < (size_t)w * h; p++) {
+                    if (!c.opaque[i][p]) holes++;
+                    if (memcmp(&frames[i].bgr[p * 3], &frames[i - 1].bgr[p * 3], 3) == 0 &&
+                        memcmp(&c.bgr[i][p * 3], &c.bgr[i - 1][p * 3], 3) != 0) flicker++;
+                }
+            CHECK(flicker == 0 && holes == 0);
+        }
+
+    // Without differencing the dispose setting still applies.
+    EncodeOptions plain; plain.dispose = 3;
+    DecodedGif d;
+    CHECK(encodeAndDecode(frames, plain, &d));
+    for (size_t i = 0; i < d.frames.size(); i++) CHECK(d.frames[i].dispose == 3);
+}
+
+// GLOBAL palette without dithering: the composited animation equals a full-frame encode
+// with the same palette (the slot reserved via a transparent colour absent from the frames).
+static void testFrameDiffGlobalMatchesFullFrames() {
+    const int w = 64, h = 48;
+    std::vector<Frame> frames = movingSquareFrames(w, h, 6);
+    frames.push_back(frames.back());
+    frames.push_back(makeNoise(w, h, 3)); // a full-canvas change
+    frames.push_back(frames[2]);
+    EncodeOptions diff, full;
+    diff.paletteMode = full.paletteMode = GIFENC_PALETTE_GLOBAL;
+    diff.frameDiff = GIFENC_FRAMEDIFF_ON;
+    full.transparent = 0x010203; full.transparentReserve = 1;
+    DecodedGif dd, df;
+    Composited cd, cf;
+    CHECK(encodeDecodeComposite(frames, diff, &dd, &cd));
+    CHECK(encodeDecodeComposite(frames, full, &df, &cf));
+    if (cd.bgr.size() != frames.size() || cf.bgr.size() != frames.size()) return;
+    // Same palette apart from the reserved slot, which the reference fills with its colour.
+    const int slot = df.frames[0].transparent;
+    CHECK(slot >= 0 && dd.frames[1].transparent == slot);
+    for (int i = 0; i < 256; i++)
+        if (i != slot) CHECK(memcmp(&dd.frames[0].palette[i * 3], &df.frames[0].palette[i * 3], 3) == 0);
+    for (size_t i = 0; i < frames.size(); i++) {
+        CHECK(cd.bgr[i] == cf.bgr[i]);
+        CHECK(std::count(cd.opaque[i].begin(), cd.opaque[i].end(), 1) == w * h);
+    }
+}
+
+// LOCAL palette: changed rectangles train their own palette, so a small region of colours
+// absent from the first frame is reproduced closely.
+static void testFrameDiffLocalRegionPalette() {
+    const int w = 64, h = 48;
+    std::vector<Frame> frames(2, makeGradient(w, h));
+    for (int y = 10; y < 20; y++)
+        for (int x = 30; x < 42; x++) {
+            uint8_t* p = &frames[1].bgr[((size_t)y * w + x) * 3];
+            p[0] = (uint8_t)(100 + x); p[1] = (uint8_t)(10 + y); p[2] = 12;
+        }
+    EncodeOptions diff; diff.frameDiff = GIFENC_FRAMEDIFF_ON;
+    DecodedGif d;
+    Composited c;
+    CHECK(encodeDecodeComposite(frames, diff, &d, &c));
+    if (c.bgr.size() != 2) return;
+    CHECK(d.frames[1].localTable && d.frames[1].x == 30 && d.frames[1].y == 10);
+    CHECK(d.frames[1].w == 12 && d.frames[1].h == 10);
+    CHECK(maxChannelError(c.bgr[1], frames[1].bgr) <= std::max(4, maxChannelError(c.bgr[0], frames[0].bgr)));
+    EncodeOptions full;
+    DecodedGif df;
+    Composited cf;
+    CHECK(encodeDecodeComposite(frames, full, &df, &cf));
+    if (cf.bgr.size() == 2) CHECK(psnr(frames[1].bgr, c.bgr[1], w, h, 0) >= psnr(frames[1].bgr, cf.bgr[1], w, h, 0));
+}
+
+// Tolerance compares against the source that produced each displayed pixel, so slow changes
+// cannot accumulate: the error stays within the tolerance plus the quantization error.
+static void testFrameDiffToleranceDrift() {
+    const int w = 16, h = 8, tol = 3;
+    std::vector<Frame> frames;
+    for (int t = 0; t < 20; t++) frames.push_back(makeSolid(w, h, (uint8_t)(100 + t), (uint8_t)(90 + t), (uint8_t)(80 + t)));
+    for (int palette = 0; palette <= 1; palette++) {
+        EncodeOptions diff, full;
+        diff.paletteMode = full.paletteMode = palette;
+        diff.frameDiff = GIFENC_FRAMEDIFF_ON; diff.diffTolerance = tol;
+        DecodedGif d, df;
+        Composited c, cf;
+        CHECK(encodeDecodeComposite(frames, diff, &d, &c));
+        CHECK(encodeDecodeComposite(frames, full, &df, &cf));
+        if (c.bgr.size() != frames.size() || cf.bgr.size() != frames.size()) continue;
+        int quant = 0, err = 0, unchangedFrames = 0;
+        for (size_t i = 0; i < frames.size(); i++) {
+            quant = std::max(quant, maxChannelError(cf.bgr[i], frames[i].bgr));
+            err = std::max(err, maxChannelError(c.bgr[i], frames[i].bgr));
+            if (d.frames[i].w == 1 && d.frames[i].h == 1) unchangedFrames++;
+        }
+        CHECK(err <= tol + quant);
+        CHECK(unchangedFrames >= 10); // most steps are within the tolerance
+    }
+
+    // Small noise everywhere: a tolerance above its amplitude leaves only 1x1 frames.
+    std::vector<Frame> noisy;
+    for (uint32_t s = 0; s < 4; s++) {
+        Frame f = makeGradient(32, 24);
+        for (size_t i = 0; i < f.bgr.size(); i++) f.bgr[i] = (uint8_t)std::min(255, f.bgr[i] + (int)((i * 7 + s * 13) % 4));
+        noisy.push_back(f);
+    }
+    EncodeOptions opt; opt.frameDiff = GIFENC_FRAMEDIFF_ON; opt.diffTolerance = 3;
+    DecodedGif d;
+    CHECK(encodeAndDecode(noisy, opt, &d));
+    for (size_t i = 1; i < d.frames.size(); i++) CHECK(d.frames[i].w == 1 && d.frames[i].h == 1);
+}
+
+static int strayTransparent(const DecodedFrame& f, const Frame& src, int b, int g, int r, int* misses) {
+    int stray = 0;
+    *misses = 0;
+    for (size_t i = 0; i < f.indices.size(); i++) {
+        const uint8_t* p = &src.bgr[i * 3];
+        const bool key = p[0] == b && p[1] == g && p[2] == r;
+        if (!key && f.indices[i] == f.transparent) stray++;
+        if (key && f.indices[i] != f.transparent) (*misses)++;
+    }
+    return stray;
+}
+
+// Without a reserved slot and dithering, pixels whose nearest entry is the transparent one
+// also become transparent; with it, exactly the pixels of the transparent colour do.
+static void testTransparentReserve() {
+    const int w = 40, h = 30;
+    std::vector<Frame> frames;
+    frames.push_back(makeKeyed(w, h));
+    frames.push_back(makeGradient(w, h)); // no key-coloured pixels
+    frames.push_back(makeNoise(w, h, 4));
+    EncodeOptions holes; holes.transparent = 0x00FF00;
+    DecodedGif dh;
+    CHECK(encodeAndDecode(frames, holes, &dh));
+    int strayDefault = 0, misses = 0;
+    for (size_t i = 0; i < dh.frames.size(); i++) strayDefault += strayTransparent(dh.frames[i], frames[i], 0, 255, 0, &misses);
+    CHECK(strayDefault > 0); // the behaviour the reserved slot fixes
+
+    for (int palette = 0; palette <= 1; palette++)
+        for (int dither = 0; dither <= 1; dither++) {
+            EncodeOptions opt;
+            opt.paletteMode = palette; opt.dither = dither; opt.transparent = 0x00FF00; opt.transparentReserve = 1;
+            DecodedGif d;
+            CHECK(encodeAndDecode(frames, opt, &d));
+            for (size_t i = 0; i < d.frames.size(); i++) {
+                const DecodedFrame& f = d.frames[i];
+                CHECK(f.transparent >= 0 && f.dispose == 2);
+                CHECK(strayTransparent(f, frames[i], 0, 255, 0, &misses) == 0);
+                CHECK(misses == 0);
+                // The slot shows the transparent colour to decoders that ignore transparency.
+                if (palette == GIFENC_PALETTE_LOCAL || i == 0) {
+                    const uint8_t* slot = &f.palette[(size_t)f.transparent * 3];
+                    CHECK(slot[0] == 0 && slot[1] == 255 && slot[2] == 0);
+                }
+            }
+        }
+}
+
+// A transparent colour makes frames full-canvas, as without differencing; frames after it
+// start again from a full frame.
+static void testFrameDiffWithTransparentColour() {
+    const int w = 40, h = 30;
+    std::vector<Frame> frames;
+    frames.push_back(makeKeyed(w, h));
+    frames.push_back(makeKeyed(w, h));
+    frames.push_back(makeGradient(w, h));
+    for (int palette = 0; palette <= 1; palette++) {
+        EncodeOptions diff, plain;
+        diff.paletteMode = plain.paletteMode = palette;
+        diff.transparent = plain.transparent = 0x00FF00;
+        diff.frameDiff = GIFENC_FRAMEDIFF_ON;
+        Bytes a, b;
+        CHECK(encodeFrames(frames, diff, &a));
+        CHECK(encodeFrames(frames, plain, &b));
+        if (palette == GIFENC_PALETTE_LOCAL) CHECK(a == b);
+        DecodedGif d;
+        CHECK(decodeGif(a, &d) && d.frames.size() == frames.size());
+        for (size_t i = 0; i < d.frames.size(); i++) {
+            const DecodedFrame& f = d.frames[i];
+            CHECK(f.w == w && f.h == h && f.dispose == 2 && f.transparent >= 0);
+            int misses = 0;
+            const int stray = strayTransparent(f, frames[i], 0, 255, 0, &misses);
+            CHECK(misses == 0);
+            // A shared palette reserves the slot for differencing, which the colour then uses.
+            if (palette == GIFENC_PALETTE_GLOBAL) CHECK(stray == 0);
+        }
+    }
+
+    // Setting the colour mid-stream: those frames are full, and the next one is full again.
+    GifEncoder* e = GifEncoder_create();
+    FILE* f = tmpfile();
+    CHECK(e != NULL && f != NULL);
+    if (!e || !f) { GifEncoder_destroy(e); if (f) fclose(f); return; }
+    std::vector<Frame> moving = movingSquareFrames(w, h, 5);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 1);
+    CHECK(GifEncoder_startStream(e, f) == 1);
+    for (size_t i = 0; i < moving.size(); i++) {
+        GifEncoder_setTransparent(e, i == 2 ? 0x00FF00 : -1);
+        Bytes copy(moving[i].bgr);
+        CHECK(GifEncoder_addFrame(e, &copy[0], w, h) == 1);
+    }
+    CHECK(GifEncoder_finish(e) == 1);
+    Bytes gif;
+    CHECK(readStream(f, &gif));
+    fclose(f);
+    GifEncoder_destroy(e);
+    DecodedGif d;
+    Composited c;
+    CHECK(decodeGif(gif, &d) && d.frames.size() == moving.size() && compositeGif(d, &c));
+    if (d.frames.size() != moving.size()) return;
+    const bool fullFrame[] = { true, false, true, true, false };
+    for (size_t i = 0; i < d.frames.size(); i++) {
+        CHECK((d.frames[i].w == w && d.frames[i].h == h) == fullFrame[i]);
+        CHECK(d.frames[i].dispose == (i == 2 ? 2 : 1));
+    }
+    // Frame 2 has no key-coloured pixels but is disposed to background, so frame 3 must redraw.
+    for (size_t i = 3; i < c.opaque.size(); i++) CHECK(std::count(c.opaque[i].begin(), c.opaque[i].end(), 1) == w * h);
+}
+
+// A reused encoder gives the same output as a fresh one for every stream.
+static void testFrameDiffReuseAfterFinish() {
+    std::vector<Frame> frames = movingSquareFrames(40, 30, 3);
+    EncodeOptions opt; opt.frameDiff = GIFENC_FRAMEDIFF_ON; opt.diffTolerance = 2;
+    Bytes expected;
+    CHECK(encodeFrames(frames, opt, &expected));
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    GifEncoder_setDelay(e, 100);
+    GifEncoder_setRepeat(e, 0);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 2) == 1);
+    Bytes s1, s2;
+    CHECK(streamOnEncoder(e, frames, NULL, &s1));
+    CHECK(streamOnEncoder(e, frames, NULL, &s2));
+    CHECK(s1 == expected && s2 == expected);
+    GifEncoder_destroy(e);
+}
+
+static void testFrameDiffDeterminism() {
+    std::vector<Frame> frames = movingSquareFrames(48, 40, 4);
+    frames.push_back(makeNoise(48, 40, 2));
+    for (int dither = 0; dither <= 1; dither++) {
+        EncodeOptions opt; opt.frameDiff = GIFENC_FRAMEDIFF_ON; opt.dither = dither; opt.diffTolerance = 1;
+        Bytes a, t1, t2;
+        CHECK(encodeFrames(frames, opt, &a));
+        bool ok1 = false, ok2 = false;
+        std::thread th1([&]() { ok1 = encodeFrames(frames, opt, &t1); });
+        std::thread th2([&]() { ok2 = encodeFrames(frames, opt, &t2); });
+        th1.join();
+        th2.join();
+        CHECK(ok1 && ok2 && t1 == a && t2 == a);
+    }
+}
+
+// Encodes frames on an encoder whose GLOBAL palette was fixed by GifEncoder_analyzePixels from
+// the first frame with frame differencing off, so the palette has no reserved slot. With
+// `force`, differencing is then switched on by writing the field directly, past the setter.
+static bool encodeAfterFixedPalette(const std::vector<Frame>& frames, int dither, bool force, Bytes* out) {
+    GifEncoder* e = GifEncoder_create();
+    FILE* f = tmpfile();
+    bool ok = e != NULL && f != NULL;
+    if (ok) {
+        const Frame& first = frames[0];
+        GifEncoder_setDelay(e, 100);
+        GifEncoder_setRepeat(e, 0);
+        GifEncoder_setDither(e, dither);
+        GifEncoder_setSize(e, first.w, first.h);
+        ok = GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1;
+        e->pixels = (uint8_t*)malloc(first.bgr.size());
+        ok = ok && e->pixels != NULL;
+        if (ok) {
+            memcpy(e->pixels, &first.bgr[0], first.bgr.size());
+            GifEncoder_analyzePixels(e);
+            ok = e->globalPalette != NULL;
+        }
+        // A palette fixed without a slot cannot leave pixels transparent.
+        CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 0);
+        CHECK(e->frameDiff == GIFENC_FRAMEDIFF_OFF);
+        CHECK(GifEncoder_setTransparentReserve(e, 1) == 0);
+        CHECK(GifEncoder_setTransparentReserve(e, 0) == 1 && e->transparentReserve == 0);
+        CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_OFF, 3) == 1);
+        if (force) e->frameDiff = GIFENC_FRAMEDIFF_ON;
+        ok = ok && GifEncoder_startStream(e, f) == 1;
+        for (size_t i = 0; ok && i < frames.size(); i++) {
+            Bytes copy(frames[i].bgr);
+            ok = GifEncoder_addFrame(e, &copy[0], frames[i].w, frames[i].h) == 1;
+        }
+        ok = (GifEncoder_finish(e) == 1) && ok;
+        ok = ok && readStream(f, out);
+    }
+    if (f) fclose(f);
+    GifEncoder_destroy(e);
+    return ok;
+}
+
+// Regression: a GLOBAL palette fixed through GifEncoder_analyzePixels before differencing was
+// enabled has no reserved slot; differencing must not write the missing slot as index 255.
+static void testFrameDiffAfterFixedPalette() {
+    const int w = 40, h = 30;
+    std::vector<Frame> frames = movingSquareFrames(w, h, 4);
+    frames.push_back(frames.back());
+    for (int dither = 0; dither <= 1; dither++) {
+        Bytes plain, forced;
+        CHECK(encodeAfterFixedPalette(frames, dither, false, &plain));
+        CHECK(encodeAfterFixedPalette(frames, dither, true, &forced));
+        DecodedGif dp, df;
+        Composited cp, cf;
+        CHECK(decodeGif(plain, &dp) && compositeGif(dp, &cp) && cp.bgr.size() == frames.size());
+        CHECK(decodeGif(forced, &df) && compositeGif(df, &cf) && cf.bgr.size() == frames.size());
+        if (cp.bgr.size() != frames.size() || cf.bgr.size() != frames.size()) continue;
+        CHECK(dp.frames[0].palette == df.frames[0].palette);
+        for (size_t i = 0; i < frames.size(); i++) {
+            const DecodedFrame& f = df.frames[i];
+            CHECK(dp.frames[i].transparent < 0 && dp.frames[i].w == w && dp.frames[i].h == h);
+            CHECK(std::count(cf.opaque[i].begin(), cf.opaque[i].end(), 1) == w * h);
+            if (f.w == 1 && f.h == 1 && i > 0) {
+                CHECK(f.indices.size() == 1 && f.indices[0] == f.transparent); // unchanged frame
+                continue;
+            }
+            // Without a slot, changed rectangles are drawn opaque.
+            CHECK(f.transparent < 0 && f.dispose == 1);
+            if (i > 0) CHECK(f.w < w);
+            if (!dither) CHECK(cf.bgr[i] == cp.bgr[i]);
+        }
+    }
+}
+
+// Inside a changed rectangle, pixels left transparent must keep the source that produced
+// their displayed colour as the reference, or slow changes accumulate without bound.
+static void testFrameDiffToleranceInsideRectangle() {
+    const int w = 32, h = 16, tol = 3, n = 20;
+    std::vector<Frame> frames;
+    for (int t = 0; t < n; t++) {
+        Frame f = makeSolid(w, h, 200, 180, 40);
+        for (int y = 4; y < 12; y++)
+            for (int x = 8; x < 16; x++) {
+                uint8_t* p = &f.bgr[((size_t)y * w + x) * 3];
+                p[0] = (uint8_t)(60 + 2 * t); p[1] = (uint8_t)(70 + 2 * t); p[2] = (uint8_t)(120 + 2 * t);
+            }
+        // Opposite corners change every frame, so the rectangle always covers the block.
+        const uint8_t v = (t & 1) ? 10 : 250;
+        memset(&f.bgr[0], v, 3);
+        memset(&f.bgr[((size_t)(h - 1) * w + (w - 1)) * 3], v, 3);
+        frames.push_back(f);
+    }
+    EncodeOptions diff, full;
+    diff.frameDiff = GIFENC_FRAMEDIFF_ON; diff.diffTolerance = tol;
+    DecodedGif d, df;
+    Composited c, cf;
+    CHECK(encodeDecodeComposite(frames, diff, &d, &c));
+    CHECK(encodeDecodeComposite(frames, full, &df, &cf));
+    if (c.bgr.size() != (size_t)n || cf.bgr.size() != (size_t)n) return;
+    int quant = 0, err = 0, redrawn = 0;
+    const size_t probe = (size_t)8 * w + 12; // inside the block
+    for (int t = 0; t < n; t++) {
+        quant = std::max(quant, maxChannelError(cf.bgr[t], frames[t].bgr));
+        err = std::max(err, maxChannelError(c.bgr[t], frames[t].bgr));
+        const DecodedFrame& f = d.frames[t];
+        if (t > 0) CHECK(f.x == 0 && f.y == 0 && f.w == w && f.h == h);
+        if (t > 0 && f.indices[probe] != f.transparent) redrawn++;
+    }
+    CHECK(err <= tol + quant);
+    CHECK(redrawn >= n / 3 && redrawn < n - 1); // redrawn every second step, not every frame
+}
+
+// Fixes a GLOBAL palette from a gradient through GifEncoder_analyzePixels.
+static bool fixPaletteWithAnalyze(GifEncoder* e) {
+    const Frame f = makeGradient(16, 12);
+    GifEncoder_setSize(e, f.w, f.h);
+    e->pixels = (uint8_t*)malloc(f.bgr.size());
+    if (!e->pixels) return false;
+    memcpy(e->pixels, &f.bgr[0], f.bgr.size());
+    GifEncoder_analyzePixels(e);
+    return e->globalPalette != NULL;
+}
+
+// For a shared palette fixed without a slot, the setters refuse only switching a setting on;
+// repeating the current value succeeds and changes nothing.
+static void testSettersOnFixedPalette() {
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 1);
+    CHECK(fixPaletteWithAnalyze(e)); // no transparent colour, so no slot is reserved
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 1 && e->transparentReserve == 1);
+    CHECK(GifEncoder_setTransparentReserve(e, 0) == 1 && e->transparentReserve == 0);
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 0 && e->transparentReserve == 0);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 0 && e->frameDiff == GIFENC_FRAMEDIFF_OFF);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_OFF, 4) == 1 && e->diffTolerance == 4);
+    e->frameDiff = GIFENC_FRAMEDIFF_ON; // already on (set past the setter): repeating succeeds
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 2) == 1);
+    CHECK(e->frameDiff == GIFENC_FRAMEDIFF_ON && e->diffTolerance == 2);
+    GifEncoder_destroy(e);
+
+    // With differencing on first, the shared palette reserves a slot and both setters accept.
+    e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 1);
+    CHECK(fixPaletteWithAnalyze(e));
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 5) == 1 && e->diffTolerance == 5);
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 1 && e->transparentReserve == 1);
+    GifEncoder_destroy(e);
+}
+
+static void testFrameDiff() {
+    testCompositor();
+    testFrameDiffArguments();
+    testFrameDiffOffIsDefault();
+    testFrameDiffStructure();
+    testFrameDiffGlobalMatchesFullFrames();
+    testFrameDiffLocalRegionPalette();
+    testFrameDiffToleranceDrift();
+    testFrameDiffToleranceInsideRectangle();
+    testFrameDiffAfterFixedPalette();
+    testSettersOnFixedPalette();
+    testTransparentReserve();
+    testFrameDiffWithTransparentColour();
+    testFrameDiffReuseAfterFinish();
+    testFrameDiffDeterminism();
+}
+#endif
+
 #ifdef GIFENC_PRINT_GOLDEN
 int main() {
     std::vector<GoldenCase> cases = goldenCases();
@@ -1378,6 +2081,7 @@ int main() {
     testCropPadModes();
     testWriteFailures();
     testGlobalPalette();
+    testFrameDiff();
 
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);
