@@ -408,6 +408,12 @@ static std::vector<GoldenCase> goldenCases() {
     c.frames.push_back(makeScene(40, 30, true)); c.frames.push_back(makeScene(40, 30, false));
     cases.push_back(c);
 
+    // 500 sampled pixels for 1200-pixel frames: the factor drops from 10 to 4 (rounded down).
+    c = GoldenCase(); c.name = "global_mid_factor_samples_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
+    c.samples.push_back(makeScene(25, 20, false));
+    c.frames.push_back(makeScene(40, 30, true)); c.frames.push_back(makeScene(40, 30, false));
+    cases.push_back(c);
+
     c = GoldenCase(); c.name = "global_fs_keyed_samples_40x30"; c.opt.paletteMode = GIFENC_PALETTE_GLOBAL;
     c.opt.dither = GIFENC_DITHER_FLOYD_STEINBERG; c.opt.transparent = 0x00FF00;
     c.samples.push_back(makeKeyed(40, 30)); c.samples.push_back(makeNoise(40, 30, 6));

@@ -76,10 +76,14 @@ int GifEncoder_setPaletteMode(GifEncoder* encoder, int mode);
 // GIFENC_PALETTE_GLOBAL only: samples a width x height BGR image into a bounded reservoir
 // used to train the shared palette at the first addFrame. May be called any number of times
 // before the first frame of a stream; without samples the palette is trained on the first
-// frame alone. Training uses the quality setting's sampling factor, lowered when needed so
-// that it uses at least as many pixels as the first frame alone would. Samples spread the
-// palette over every sampled colour: this usually helps when colours change over the
-// animation, but costs one-off training time and is not guaranteed to improve every frame.
+// frame alone. Training lowers the quality setting's sampling factor, down to 1, so that
+// where enough samples are held it uses at least as many pixels as the first frame alone
+// would; it never uses more than the samples held (at most 262,144). A few small samples
+// can therefore give a worse palette than none: sample representative frames covering at
+// least about one frame's worth of pixels.
+// Samples spread the palette over every sampled colour: this usually helps when colours
+// change over the animation, but costs one-off training time and is not guaranteed to
+// improve every frame.
 // Returns 0 (and changes nothing) for invalid arguments, another palette mode, a call after
 // the first frame, or allocation failure. finish() discards the samples.
 int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int width, int height);

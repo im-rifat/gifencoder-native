@@ -493,7 +493,8 @@ static int analyzeFramePixels(GifEncoder* encoder, GlobalPalette** pending) {
         if (samples && samples->count > 0) {
             // The reservoir is capped, so with the quality setting alone a large frame would
             // train on fewer pixels from samples than from itself. Lower the sampling factor
-            // until at least as many pixels as the frame alone would give are used.
+            // (down to 1) so that at least as many pixels as the frame alone would give are
+            // used, or every sample when fewer are held.
             int factor = encoder->sample;
             const long long scaled = (long long)encoder->sample * samples->count / nPix;
             if (scaled < factor) factor = scaled < 1 ? 1 : (int)scaled;

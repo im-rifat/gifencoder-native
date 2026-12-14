@@ -11,4 +11,5 @@
     { "global_samples_scenes_48x40", 0xb2debee1603b6276ULL },
     { "global_samples_reservoir_40x30", 0x4dafc7193ca5be95ULL },
     { "global_small_samples_40x30", 0xd0175ccb6611667eULL },
+    { "global_mid_factor_samples_40x30", 0x7e927ec0bb4ef36bULL },
     { "global_fs_keyed_samples_40x30", 0x55d2790fe35c18feULL },
