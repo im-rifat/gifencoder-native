@@ -142,9 +142,15 @@ int GifEncoder_finish(GifEncoder* encoder) {
     int ok = 1;
     encoder->started = 0;
     GifEncoder_writeByte(encoder, 0x3b); // GIF trailer
-    // The stream's error indicator is sticky, so any earlier failed write is reported here.
-    if (encoder->outputStream && ferror(encoder->outputStream)) ok = 0;
-    if (encoder->closeStream && encoder->outputStream && fclose(encoder->outputStream) != 0) ok = 0;
+    FILE* stream = encoder->outputStream;
+    if (stream) {
+        // Flush caller-owned streams so buffered write errors are reported here; streams
+        // opened by startFile are flushed by fclose below.
+        if (!encoder->closeStream && fflush(stream) != 0) ok = 0;
+        // The stream's error indicator is sticky, so any earlier failed write is reported here.
+        if (ferror(stream)) ok = 0;
+        if (encoder->closeStream && fclose(stream) != 0) ok = 0;
+    }
     encoder->outputStream = NULL;
     if (encoder->pixels) { free(encoder->pixels); encoder->pixels = NULL; }
     if (encoder->indexedPixels) { free(encoder->indexedPixels); encoder->indexedPixels = NULL; }

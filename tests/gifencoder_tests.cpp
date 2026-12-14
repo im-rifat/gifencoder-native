@@ -10,6 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(_WIN32)
+#include <signal.h>
+#include <unistd.h>
+#define GIFENC_TESTS_HAVE_PIPE 1
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <thread>
@@ -762,8 +768,9 @@ static void testCropPadModes() {
         }
 }
 
-// A failed write leaves the stream corrupt, so addFrame and finish keep reporting failure.
-static void testWriteFailureIsSticky() {
+// A stream that cannot be written fails at the header, before any frame is written, and
+// addFrame and finish keep reporting failure.
+static void testWriteFailureBeforeAnyFrame() {
     FILE* f = fopen("/dev/null", "r"); // writes fail and set the error indicator
     if (!f) {
         fprintf(stderr, "skipping write-failure test: /dev/null unavailable\n");
@@ -780,6 +787,98 @@ static void testWriteFailureIsSticky() {
         GifEncoder_destroy(e);
     }
     fclose(f);
+}
+
+#ifdef GIFENC_TESTS_HAVE_PIPE
+// Write end of a pipe that nobody reads. Writes succeed while the data fits in the pipe;
+// once the read end is closed they fail with EPIPE (SIGPIPE is ignored by the caller).
+struct PipeStream {
+    FILE* stream;
+    int readFd;
+};
+
+static bool openPipeStream(PipeStream* p, int bufferMode) {
+    int fds[2];
+    if (pipe(fds) != 0) return false;
+    p->readFd = fds[0];
+    p->stream = fdopen(fds[1], "wb");
+    if (!p->stream) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (bufferMode == _IONBF) setvbuf(p->stream, NULL, _IONBF, 0);
+    else setvbuf(p->stream, NULL, _IOFBF, 1 << 16);
+    return true;
+}
+
+static void breakPipe(PipeStream* p) {
+    if (p->readFd >= 0) close(p->readFd);
+    p->readFd = -1;
+}
+
+static void closePipeStream(PipeStream* p) {
+    breakPipe(p);
+    fclose(p->stream); // may report the broken pipe again; irrelevant here
+}
+
+// A frame whose write fails after earlier frames succeeded: that addFrame returns 0 and
+// later addFrame and finish calls keep returning 0.
+static void testWriteFailureAfterFrame(const Frame& fr) {
+    PipeStream p;
+    if (!openPipeStream(&p, _IONBF)) {
+        fprintf(stderr, "skipping write-failure-after-frame test: pipe unavailable\n");
+        return;
+    }
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (e) {
+        Bytes px(fr.bgr);
+        CHECK(GifEncoder_startStream(e, p.stream) == 1);
+        CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 1);
+        breakPipe(&p);
+        CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 0);
+        CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 0);
+        CHECK(GifEncoder_finish(e) == 0);
+        GifEncoder_destroy(e);
+    }
+    closePipeStream(&p);
+}
+
+// With full buffering, frames succeed while their bytes sit in the stdio buffer; finish
+// must flush the caller's stream and report the failure.
+static void testBufferedWriteFailureAtFinish(const Frame& fr) {
+    PipeStream p;
+    if (!openPipeStream(&p, _IOFBF)) {
+        fprintf(stderr, "skipping buffered write-failure test: pipe unavailable\n");
+        return;
+    }
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (e) {
+        Bytes px(fr.bgr);
+        CHECK(GifEncoder_startStream(e, p.stream) == 1);
+        CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 1);
+        CHECK(GifEncoder_addFrame(e, &px[0], fr.w, fr.h) == 1);
+        breakPipe(&p);
+        CHECK(GifEncoder_finish(e) == 0);
+        GifEncoder_destroy(e);
+    }
+    closePipeStream(&p);
+}
+#endif
+
+static void testWriteFailures() {
+    testWriteFailureBeforeAnyFrame();
+#ifdef GIFENC_TESTS_HAVE_PIPE
+    void (*previous)(int) = signal(SIGPIPE, SIG_IGN);
+    // Small frames keep all output well below the pipe's capacity, so writes never block.
+    testWriteFailureAfterFrame(makeGradient(8, 8));
+    testBufferedWriteFailureAtFinish(makeGradient(8, 8));
+    signal(SIGPIPE, previous);
+#else
+    fprintf(stderr, "skipping pipe-based write-failure tests on this platform\n");
+#endif
 }
 #endif
 
@@ -810,7 +909,7 @@ int main() {
     testDitherTransparency();
     testFrameSizePredicate();
     testCropPadModes();
-    testWriteFailureIsSticky();
+    testWriteFailures();
 
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);

@@ -55,6 +55,17 @@ if(GIFENCODER_BUILD_TESTS)
     add_executable(gifencoder_tests tests/gifencoder_tests.cpp)
     target_link_libraries(gifencoder_tests PRIVATE gifencoder_static Threads::Threads)
     add_test(NAME gifencoder_tests COMMAND gifencoder_tests)
+    # Allocation-failure tests link a private copy of the library whose malloc/calloc/
+    # realloc/free calls are redirected by a force-included header (GCC/Clang only).
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        add_library(gifencoder_failalloc STATIC ${SOURCES})
+        target_include_directories(gifencoder_failalloc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_options(gifencoder_failalloc PRIVATE
+            "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/tests/failalloc.h\"")
+        add_executable(gifencoder_failalloc_tests tests/failalloc_tests.cpp)
+        target_link_libraries(gifencoder_failalloc_tests PRIVATE gifencoder_failalloc)
+        add_test(NAME gifencoder_failalloc_tests COMMAND gifencoder_failalloc_tests)
+    endif()
 endif()
 # ---------------------------------------------------------
 # Warnings
@@ -63,9 +74,11 @@ if(GIFENCODER_ENABLE_WARNINGS AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(target gifencoder gifencoder_static gifencoder_demo)
         target_compile_options(${target} PRIVATE -Wall -Wextra)
     endforeach()
-    if(GIFENCODER_BUILD_TESTS)
-        target_compile_options(gifencoder_tests PRIVATE -Wall -Wextra)
-    endif()
+    foreach(target gifencoder_tests gifencoder_failalloc gifencoder_failalloc_tests)
+        if(TARGET ${target})
+            target_compile_options(${target} PRIVATE -Wall -Wextra)
+        endif()
+    endforeach()
 endif()
 # ---------------------------------------------------------
 # Installation rules
