@@ -43,6 +43,10 @@ typedef struct {
     int paletteMode;         // GIFENC_PALETTE_* mode (appended, as above)
     void* globalPalette;     // internal: shared palette of the current stream (GLOBAL mode)
     void* paletteSamples;    // internal: pixels sampled for the shared palette (GLOBAL mode)
+    int frameDiff;           // GIFENC_FRAMEDIFF_* mode (appended, as above)
+    int diffTolerance;       // per-channel tolerance for unchanged pixels (frame differencing)
+    int transparentReserve;  // reserve a palette slot for the transparent colour
+    void* diffState;         // internal: displayed-pixel reference of the current stream (frame differencing)
 } GifEncoder;
 
 // Dither modes for GifEncoder_setDither.
@@ -55,6 +59,12 @@ enum {
 enum {
     GIFENC_PALETTE_LOCAL = 0, // a palette trained per frame; frames after the first carry a local table (default)
     GIFENC_PALETTE_GLOBAL = 1 // one palette for every frame, written once as the global table
+};
+
+// Frame differencing modes for GifEncoder_setFrameDiff.
+enum {
+    GIFENC_FRAMEDIFF_OFF = 0, // every frame covers the whole canvas (default)
+    GIFENC_FRAMEDIFF_ON = 1   // frames cover only the changed rectangle; unchanged pixels are transparent
 };
 
 GifEncoder* GifEncoder_create();
@@ -87,6 +97,27 @@ int GifEncoder_setPaletteMode(GifEncoder* encoder, int mode);
 // Returns 0 (and changes nothing) for invalid arguments, another palette mode, a call after
 // the first frame, or allocation failure. finish() discards the samples.
 int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int width, int height);
+// Frame differencing: after the first frame, each frame covers only the bounding rectangle of
+// pixels that differ from what is displayed, is drawn over the previous frame (disposal 1, so
+// GifEncoder_setDispose is ignored), and leaves pixels inside that rectangle transparent where
+// they are unchanged. A pixel is unchanged when every channel is within `tolerance` (0..255) of
+// the source pixel that produced its displayed colour, so the error never exceeds the tolerance.
+// A frame with no change is written as a 1x1 transparent frame that keeps its delay. One
+// palette slot is reserved for transparency; in GIFENC_PALETTE_LOCAL mode, later frames train
+// their palette on the changed rectangle only. Frames added while a transparent colour is set
+// (GifEncoder_setTransparent) are written in full, as without differencing.
+// Keeps a copy of the displayed source pixels (width * height * 3 bytes) until finish().
+// Returns 0 (and changes nothing) for a NULL encoder, an unknown mode, a tolerance outside
+// 0..255, or once a frame of the current stream has been written. Persists across finish().
+int GifEncoder_setFrameDiff(GifEncoder* encoder, int mode, int tolerance);
+// Non-zero reserves one palette slot for the transparent colour: only pixels exactly equal to
+// it become transparent (by default, other pixels whose nearest palette entry is the one chosen
+// for transparency also do). Changes output only while a transparent colour is set; in
+// GIFENC_PALETTE_GLOBAL mode the slot is chosen with the shared palette, so the colour must be
+// set before the first frame (frame differencing always reserves it). Returns 0
+// (and changes nothing) for a NULL encoder or once a frame of the current stream has been
+// written. Persists across finish().
+int GifEncoder_setTransparentReserve(GifEncoder* encoder, int enable);
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h);
 void GifEncoder_setPosition(GifEncoder* encoder, int x, int y);
 int GifEncoder_startStream(GifEncoder* encoder, FILE* stream);

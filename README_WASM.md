@@ -25,7 +25,7 @@ emcc src/GifEncoder.cpp src/NeuQuant.cpp src/lzwencoder.cpp \
   -s WASM=1 \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s FORCE_FILESYSTEM=1 \
-  -s EXPORTED_FUNCTIONS="['_GifEncoder_create', '_GifEncoder_destroy', '_GifEncoder_setSize', '_GifEncoder_setDelay', '_GifEncoder_setRepeat', '_GifEncoder_setDither', '_GifEncoder_setPaletteMode', '_GifEncoder_addPaletteSample', '_GifEncoder_startFile', '_GifEncoder_addFrame', '_GifEncoder_finish', '_malloc', '_free']" \
+  -s EXPORTED_FUNCTIONS="['_GifEncoder_create', '_GifEncoder_destroy', '_GifEncoder_setSize', '_GifEncoder_setDelay', '_GifEncoder_setRepeat', '_GifEncoder_setDither', '_GifEncoder_setPaletteMode', '_GifEncoder_addPaletteSample', '_GifEncoder_setFrameDiff', '_GifEncoder_startFile', '_GifEncoder_addFrame', '_GifEncoder_finish', '_malloc', '_free']" \
   -s EXPORTED_RUNTIME_METHODS="['ccall', 'cwrap', 'HEAPU8', 'FS']" \
   -o html_examples/gifencoder.js
 ```
@@ -81,6 +81,8 @@ class WasmGifEncoder {
     // 0 = GIFENC_PALETTE_LOCAL (default), 1 = GIFENC_PALETTE_GLOBAL; returns 0 once a frame was added
     this.setPaletteMode = this.Module.cwrap('GifEncoder_setPaletteMode', 'number', ['number', 'number']);
     this.addPaletteSampleRaw = this.Module.cwrap('GifEncoder_addPaletteSample', 'number', ['number', 'number', 'number', 'number']);
+    // (ptr, mode, tolerance): 0 = GIFENC_FRAMEDIFF_OFF (default), 1 = GIFENC_FRAMEDIFF_ON; returns 0 once a frame was added
+    this.setFrameDiff = this.Module.cwrap('GifEncoder_setFrameDiff', 'number', ['number', 'number', 'number']);
     this.startFile = this.Module.cwrap('GifEncoder_startFile', 'number', ['number', 'string']);
     this.addFrameRaw = this.Module.cwrap('GifEncoder_addFrame', 'number', ['number', 'number', 'number', 'number']);
     this.finish = this.Module.cwrap('GifEncoder_finish', 'number', ['number']);
@@ -123,6 +125,8 @@ addPaletteSample(bgrUint8Array, width, height) {
   return ok === 1; // false after the first addFrame, or when the mode is not GLOBAL
 }
 ```
+
+For screen recordings and other mostly static animations, call `setFrameDiff(ptr, 1, 0)` before the first `addFrame` so that each frame stores only the rectangle that changed (use a tolerance of about `8` for camera or video input). The encoder then keeps a copy of the displayed pixels (`width * height * 3` bytes) on the WASM heap until `finish`.
 
 ### 3. Read Output Bytes
 Once encoding is finished, read the compiled bytes back from Emscripten's virtual filesystem:

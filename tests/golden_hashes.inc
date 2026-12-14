@@ -13,3 +13,9 @@
     { "global_small_samples_40x30", 0xd0175ccb6611667eULL },
     { "global_mid_factor_samples_40x30", 0x7e927ec0bb4ef36bULL },
     { "global_fs_keyed_samples_40x30", 0x55d2790fe35c18feULL },
+// Frame differencing and reserved transparent slot cases, generated when those modes were added.
+    { "diff_global_moving_48x32", 0x46d4c8961661d6e7ULL },
+    { "diff_local_fs_moving_48x32", 0x504411d4d5cccdafULL },
+    { "diff_tolerance_noise_33x17", 0x8aa0c9157ea55865ULL },
+    { "reserve_keyed_40x30", 0x685b22c8b51bc289ULL },
+    { "reserve_global_fs_keyed_40x30", 0x328144918ac8bfb8ULL },

@@ -82,6 +82,8 @@ struct Config {
     bool padded; // canvas larger than the frame, exercising the crop/pad copy
     int paletteMode;
     bool samples; // add palette samples before the first frame (GIFENC_PALETTE_GLOBAL only)
+    bool frameDiff; // GIFENC_FRAMEDIFF_ON, with frames that change partly and then not at all
+    bool reserve;   // GifEncoder_setTransparentReserve
 };
 
 static const int kFrameW = 24, kFrameH = 16;
@@ -100,6 +102,26 @@ static Bytes makeFrame(int seed) {
     return px;
 }
 
+// Frames encoded for a configuration. With frame differencing, the second frame changes a
+// block (a sub-rectangle frame) and the third repeats it (a 1x1 unchanged frame).
+static std::vector<Bytes> makeFrames(const Config& c) {
+    std::vector<Bytes> frames;
+    frames.push_back(makeFrame(1));
+    if (!c.frameDiff) {
+        frames.push_back(makeFrame(2));
+        return frames;
+    }
+    Bytes changed = makeFrame(1);
+    for (int y = 2; y < 10; y++)
+        for (int x = 12; x < 20; x++) {
+            uint8_t* p = &changed[((size_t)y * kFrameW + x) * 3];
+            p[0] = (uint8_t)(x * 9); p[1] = 30; p[2] = (uint8_t)(y * 20);
+        }
+    frames.push_back(changed);
+    frames.push_back(changed);
+    return frames;
+}
+
 static GifEncoder* createEncoder(const Config& c, FILE* f) {
     GifEncoder* e = GifEncoder_create();
     if (!e) return NULL;
@@ -108,6 +130,8 @@ static GifEncoder* createEncoder(const Config& c, FILE* f) {
     GifEncoder_setRepeat(e, 0);
     if (c.transparent) GifEncoder_setTransparent(e, 0x00FF00);
     bool ok = GifEncoder_setPaletteMode(e, c.paletteMode) == 1;
+    if (ok && c.frameDiff) ok = GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 1;
+    if (ok && c.reserve) ok = GifEncoder_setTransparentReserve(e, 1) == 1;
     if (ok && c.samples) {
         Bytes sample = makeFrame(3);
         ok = GifEncoder_addPaletteSample(e, &sample[0], kFrameW, kFrameH) == 1;
@@ -134,20 +158,21 @@ static Bytes readAll(FILE* f) {
     return out;
 }
 
-// Encodes frames a then b with no failures; returns the bytes and the number of allocation
-// calls made by addFrame for each frame.
-static Bytes encodeReference(const Config& c, Bytes a, Bytes b, long* callsA, long* callsB) {
+// Encodes the configuration's frames with no failures; returns the bytes and the number of
+// allocation calls made by addFrame for each frame.
+static Bytes encodeReference(const Config& c, std::vector<long>* calls) {
     Bytes out;
     FILE* f = tmpfile();
     if (!f) return out;
+    std::vector<Bytes> frames = makeFrames(c);
+    calls->assign(frames.size(), 0);
     GifEncoder* e = createEncoder(c, f);
     if (e) {
-        armFailure(0);
-        CHECK(GifEncoder_addFrame(e, &a[0], kFrameW, kFrameH) == 1);
-        *callsA = g_calls;
-        armFailure(0);
-        CHECK(GifEncoder_addFrame(e, &b[0], kFrameW, kFrameH) == 1);
-        *callsB = g_calls;
+        for (size_t i = 0; i < frames.size(); i++) {
+            armFailure(0);
+            CHECK(GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH) == 1);
+            (*calls)[i] = g_calls;
+        }
         CHECK(GifEncoder_finish(e) == 1);
         out = readAll(f);
         GifEncoder_destroy(e);
@@ -156,30 +181,32 @@ static Bytes encodeReference(const Config& c, Bytes a, Bytes b, long* callsA, lo
     return out;
 }
 
-// Fails allocation call `failCall` of frame number `failFrame` (0 or 1), then retries that
-// frame. The stream must be unchanged by the failed call and the final output must equal
-// the failure-free reference.
-static void runFailureCase(const Config& c, int failFrame, long failCall, const Bytes& reference) {
+// Fails allocation call `failCall` of frame number `failFrame`, then retries that frame.
+// The stream must be unchanged by the failed call and the final output must equal the
+// failure-free reference.
+static void runFailureCase(const Config& c, size_t failFrame, long failCall, const Bytes& reference) {
     FILE* f = tmpfile();
     CHECK(f != NULL);
     if (!f) return;
-    Bytes frames[2] = { makeFrame(1), makeFrame(2) };
+    std::vector<Bytes> frames = makeFrames(c);
     GifEncoder* e = createEncoder(c, f);
     CHECK(e != NULL);
     if (e) {
-        for (int i = 0; i < 2; i++) {
+        for (size_t i = 0; i < frames.size(); i++) {
             if (i == failFrame) {
                 const long before = streamSize(f);
+                const long live = g_live;
                 armFailure(failCall);
                 const int r = GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH);
                 disarm();
                 if (r != 0) {
-                    fprintf(stderr, "dither=%d transparent=%d padded=%d palette=%d samples=%d frame=%d call=%ld not reported\n",
+                    fprintf(stderr, "dither=%d transparent=%d padded=%d palette=%d samples=%d diff=%d reserve=%d frame=%d call=%ld not reported\n",
                             c.dither, (int)c.transparent, (int)c.padded, c.paletteMode, (int)c.samples,
-                            failFrame, failCall);
+                            (int)c.frameDiff, (int)c.reserve, (int)failFrame, failCall);
                 }
                 CHECK(r == 0);
                 CHECK(streamSize(f) == before);
+                CHECK(g_live <= live); // nothing allocated by the failed call is kept
             }
             CHECK(GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH) == 1);
         }
@@ -203,24 +230,28 @@ static void testFrameAllocationFailures() {
     // palette: 0 = LOCAL, 1 = GLOBAL trained on the first frame, 2 = GLOBAL with samples
     for (int palette = 0; palette <= 2; palette++)
     for (int dither = 0; dither <= 1; dither++)
-        for (int transparent = 0; transparent <= 1; transparent++)
-            for (int padded = 0; padded <= 1; padded++) {
-                Config c;
-                c.dither = dither ? GIFENC_DITHER_FLOYD_STEINBERG : GIFENC_DITHER_NONE;
-                c.transparent = transparent != 0;
-                c.padded = padded != 0;
-                c.paletteMode = palette ? GIFENC_PALETTE_GLOBAL : GIFENC_PALETTE_LOCAL;
-                c.samples = palette == 2;
+    for (int transparent = 0; transparent <= 1; transparent++)
+    for (int padded = 0; padded <= 1; padded++)
+    for (int frameDiff = 0; frameDiff <= 1; frameDiff++)
+    for (int reserve = 0; reserve <= 1; reserve++) {
+        Config c;
+        c.dither = dither ? GIFENC_DITHER_FLOYD_STEINBERG : GIFENC_DITHER_NONE;
+        c.transparent = transparent != 0;
+        c.padded = padded != 0;
+        c.paletteMode = palette ? GIFENC_PALETTE_GLOBAL : GIFENC_PALETTE_LOCAL;
+        c.samples = palette == 2;
+        c.frameDiff = frameDiff != 0;
+        c.reserve = reserve != 0;
 
-                long callsA = 0, callsB = 0;
-                const Bytes reference = encodeReference(c, makeFrame(1), makeFrame(2), &callsA, &callsB);
-                CHECK(!reference.empty());
-                CHECK(g_live == 0);
-                CHECK(callsA > 0 && callsB > 0);
-
-                for (long k = 1; k <= callsA; k++) runFailureCase(c, 0, k, reference);
-                for (long k = 1; k <= callsB; k++) runFailureCase(c, 1, k, reference);
-            }
+        std::vector<long> calls;
+        const Bytes reference = encodeReference(c, &calls);
+        CHECK(!reference.empty());
+        CHECK(g_live == 0);
+        for (size_t i = 0; i < calls.size(); i++) {
+            CHECK(calls[i] > 0);
+            for (long k = 1; k <= calls[i]; k++) runFailureCase(c, i, k, reference);
+        }
+    }
 }
 
 // Sample sizes chosen so the second call has to grow the reservoir.
