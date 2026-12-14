@@ -25,7 +25,7 @@ emcc src/GifEncoder.cpp src/NeuQuant.cpp src/lzwencoder.cpp \
   -s WASM=1 \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s FORCE_FILESYSTEM=1 \
-  -s EXPORTED_FUNCTIONS="['_GifEncoder_create', '_GifEncoder_destroy', '_GifEncoder_setSize', '_GifEncoder_setDelay', '_GifEncoder_setRepeat', '_GifEncoder_setDither', '_GifEncoder_startFile', '_GifEncoder_addFrame', '_GifEncoder_finish', '_malloc', '_free']" \
+  -s EXPORTED_FUNCTIONS="['_GifEncoder_create', '_GifEncoder_destroy', '_GifEncoder_setSize', '_GifEncoder_setDelay', '_GifEncoder_setRepeat', '_GifEncoder_setDither', '_GifEncoder_setPaletteMode', '_GifEncoder_addPaletteSample', '_GifEncoder_startFile', '_GifEncoder_addFrame', '_GifEncoder_finish', '_malloc', '_free']" \
   -s EXPORTED_RUNTIME_METHODS="['ccall', 'cwrap', 'HEAPU8', 'FS']" \
   -o html_examples/gifencoder.js
 ```
@@ -78,6 +78,9 @@ class WasmGifEncoder {
     this.setRepeat = this.Module.cwrap('GifEncoder_setRepeat', 'void', ['number', 'number']);
     // 0 = GIFENC_DITHER_NONE (default), 1 = GIFENC_DITHER_FLOYD_STEINBERG
     this.setDither = this.Module.cwrap('GifEncoder_setDither', 'void', ['number', 'number']);
+    // 0 = GIFENC_PALETTE_LOCAL (default), 1 = GIFENC_PALETTE_GLOBAL; returns 0 once a frame was added
+    this.setPaletteMode = this.Module.cwrap('GifEncoder_setPaletteMode', 'number', ['number', 'number']);
+    this.addPaletteSampleRaw = this.Module.cwrap('GifEncoder_addPaletteSample', 'number', ['number', 'number', 'number', 'number']);
     this.startFile = this.Module.cwrap('GifEncoder_startFile', 'number', ['number', 'string']);
     this.addFrameRaw = this.Module.cwrap('GifEncoder_addFrame', 'number', ['number', 'number', 'number', 'number']);
     this.finish = this.Module.cwrap('GifEncoder_finish', 'number', ['number']);
@@ -106,6 +109,18 @@ addFrame(bgrUint8Array, width, height) {
   // 4. Always free to prevent memory leaks!
   this.Module._free(heapBufferPtr);
   return ok === 1;
+}
+```
+
+With a shared palette (`setPaletteMode(ptr, 1)`, i.e. `GIFENC_PALETTE_GLOBAL`), you can pass frames as palette samples before the first `addFrame` so that one palette covers every scene. Samples use the same heap pattern; the encoder copies what it keeps, so free the buffer right after the call:
+
+```javascript
+addPaletteSample(bgrUint8Array, width, height) {
+  const ptr = this.Module._malloc(bgrUint8Array.length);
+  this.Module.HEAPU8.set(bgrUint8Array, ptr);
+  const ok = this.addPaletteSampleRaw(this.encoderPtr, ptr, width, height);
+  this.Module._free(ptr);
+  return ok === 1; // false after the first addFrame, or when the mode is not GLOBAL
 }
 ```
 

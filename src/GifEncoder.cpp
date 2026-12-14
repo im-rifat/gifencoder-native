@@ -248,7 +248,11 @@ int GifEncoder_startFile(GifEncoder* encoder, const char* filePath) {
 }
 
 int GifEncoder_finish(GifEncoder* encoder) {
-    if (!encoder->started) return 0;
+    if (!encoder->started) {
+        // Samples collected for a stream that never started are discarded as well.
+        freeSharedPaletteState(encoder);
+        return 0;
+    }
     int ok = 1;
     encoder->started = 0;
     GifEncoder_writeByte(encoder, 0x3b); // GIF trailer
@@ -487,7 +491,13 @@ static int analyzeFramePixels(GifEncoder* encoder, GlobalPalette** pending) {
     } else {
         const PaletteSamples* samples = global ? (const PaletteSamples*)encoder->paletteSamples : NULL;
         if (samples && samples->count > 0) {
-            NeuQuant_init(&nq, samples->bgr, samples->count * 3, encoder->sample);
+            // The reservoir is capped, so with the quality setting alone a large frame would
+            // train on fewer pixels from samples than from itself. Lower the sampling factor
+            // until at least as many pixels as the frame alone would give are used.
+            int factor = encoder->sample;
+            const long long scaled = (long long)encoder->sample * samples->count / nPix;
+            if (scaled < factor) factor = scaled < 1 ? 1 : (int)scaled;
+            NeuQuant_init(&nq, samples->bgr, samples->count * 3, factor);
         } else {
             NeuQuant_init(&nq, encoder->pixels, len, encoder->sample);
         }

@@ -76,8 +76,12 @@ int GifEncoder_setPaletteMode(GifEncoder* encoder, int mode);
 // GIFENC_PALETTE_GLOBAL only: samples a width x height BGR image into a bounded reservoir
 // used to train the shared palette at the first addFrame. May be called any number of times
 // before the first frame of a stream; without samples the palette is trained on the first
-// frame alone. Returns 0 (and changes nothing) for invalid arguments, another palette mode,
-// a call after the first frame, or allocation failure. finish() discards the samples.
+// frame alone. Training uses the quality setting's sampling factor, lowered when needed so
+// that it uses at least as many pixels as the first frame alone would. Samples spread the
+// palette over every sampled colour: this usually helps when colours change over the
+// animation, but costs one-off training time and is not guaranteed to improve every frame.
+// Returns 0 (and changes nothing) for invalid arguments, another palette mode, a call after
+// the first frame, or allocation failure. finish() discards the samples.
 int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int width, int height);
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h);
 void GifEncoder_setPosition(GifEncoder* encoder, int x, int y);
@@ -85,6 +89,10 @@ int GifEncoder_startStream(GifEncoder* encoder, FILE* stream);
 int GifEncoder_startFile(GifEncoder* encoder, const char* filePath);
 
 // protected/internal
+// In GIFENC_PALETTE_GLOBAL mode the first GifEncoder_analyzePixels call of a stream fixes the
+// shared palette (later GifEncoder_addPaletteSample calls return 0), and
+// GifEncoder_writeImageDesc never sets the local-table flag, so callers composing frames from
+// these functions must write the palette once after the LSD rather than once per frame.
 void GifEncoder_analyzePixels(GifEncoder* encoder);
 int GifEncoder_findClosest(GifEncoder* encoder, int c);
 void GifEncoder_writeGraphicCtrlExt(GifEncoder* encoder);
