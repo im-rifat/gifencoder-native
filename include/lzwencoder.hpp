@@ -80,6 +80,7 @@ void LZWEncoder_free(LZWEncoder *encoder);
  Encode the image and return a malloc'd buffer containing the GIF LZW data (pixel data blocks).
  The returned buffer must be freed by the caller.
  outLen will be set to the length of the returned buffer.
+ Returns NULL (with outLen set to 0) if memory cannot be allocated.
 */
 uint8_t *LZW_encode(LZWEncoder *encoder, size_t *outLen);
 

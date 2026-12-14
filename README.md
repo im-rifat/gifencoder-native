@@ -48,8 +48,9 @@ graph TD
 * **API highlights**:
   * `GifEncoder_create()` / `GifEncoder_destroy()`: Manage the lifecycle of the encoder.
   * `GifEncoder_startFile()` / `GifEncoder_startStream()`: Set the destination and write the standard `GIF89a` header.
-  * `GifEncoder_addFrame()`: Submits a raw BGR frame buffer to the encoding pipeline.
-  * `GifEncoder_finish()`: Flushes remaining packets, appends the GIF trailer (`0x3b`), and safely closes files.
+  * `GifEncoder_addFrame()`: Submits a raw BGR frame buffer to the encoding pipeline. Returns `0` if the encoder has not been started, the size is invalid (non-positive, above 65535, or `width * height * 3` exceeds `INT_MAX`), memory cannot be allocated, or writing to the output stream fails. Size and allocation failures write nothing for that frame, so later frames can still be added; after a write failure the stream is unusable and later `addFrame()`/`finish()` calls return `0`. Frames whose size differs from `GifEncoder_setSize()` are cropped or padded with black.
+  * `GifEncoder_setDither()`: Selects how pixels are mapped to the palette. `GIFENC_DITHER_NONE` (default) uses the nearest colour; `GIFENC_DITHER_FLOYD_STEINBERG` diffuses quantization error to reduce banding on gradients and photos, at the cost of larger files (often 1.1-5x) and more frame-to-frame noise in animations.
+  * `GifEncoder_finish()`: Flushes remaining packets, appends the GIF trailer (`0x3b`), and safely closes files. Caller-supplied streams (`GifEncoder_startStream()`) are flushed but left open; files opened by `GifEncoder_startFile()` are closed. Returns `0` if any write to the stream failed, including buffered writes that fail during this flush or close.
 
 #### 2. Color Quantizer: [`NeuQuant`](include/NeuQuant.hpp)
 * **Implementation**: [NeuQuant.cpp](src/NeuQuant.cpp)
@@ -82,7 +83,12 @@ graph TD
    cmake --build build
    ```
 
-3. Run the demo application:
+3. Run the tests (enable `-Wall -Wextra` with `-DGIFENCODER_ENABLE_WARNINGS=ON`; skip tests with `-DGIFENCODER_BUILD_TESTS=OFF`):
+   ```bash
+   ctest --test-dir build --output-on-failure
+   ```
+
+4. Run the demo application:
    ```bash
    ./build/gifencoder_demo
    ```
@@ -115,6 +121,7 @@ int main() {
     GifEncoder_setSize(encoder, width, height);
     GifEncoder_setDelay(encoder, 100); // 100ms frame delay
     GifEncoder_setRepeat(encoder, 0);   // Infinite loop
+    GifEncoder_setDither(encoder, GIFENC_DITHER_FLOYD_STEINBERG); // Optional: smoother gradients
 
     // 3. Start file writing
     if (!GifEncoder_startFile(encoder, filename.c_str())) {

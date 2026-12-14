@@ -35,7 +35,7 @@ typedef struct NeuQuant {
 /* Initialization */
 void NeuQuant_init(NeuQuant* nq, uint8_t* thepic, int len, int sample);
 
-/* Main processing */
+/* Main processing. Returns a malloc'd 256*3 BGR palette, or NULL on allocation failure. */
 uint8_t* NeuQuant_process(NeuQuant* nq);
 
 /* Learning and map functions */
