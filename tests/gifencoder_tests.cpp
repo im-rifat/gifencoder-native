@@ -1992,6 +1992,48 @@ static void testFrameDiffToleranceInsideRectangle() {
     CHECK(redrawn >= n / 3 && redrawn < n - 1); // redrawn every second step, not every frame
 }
 
+// Fixes a GLOBAL palette from a gradient through GifEncoder_analyzePixels.
+static bool fixPaletteWithAnalyze(GifEncoder* e) {
+    const Frame f = makeGradient(16, 12);
+    GifEncoder_setSize(e, f.w, f.h);
+    e->pixels = (uint8_t*)malloc(f.bgr.size());
+    if (!e->pixels) return false;
+    memcpy(e->pixels, &f.bgr[0], f.bgr.size());
+    GifEncoder_analyzePixels(e);
+    return e->globalPalette != NULL;
+}
+
+// For a shared palette fixed without a slot, the setters refuse only switching a setting on;
+// repeating the current value succeeds and changes nothing.
+static void testSettersOnFixedPalette() {
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 1);
+    CHECK(fixPaletteWithAnalyze(e)); // no transparent colour, so no slot is reserved
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 1 && e->transparentReserve == 1);
+    CHECK(GifEncoder_setTransparentReserve(e, 0) == 1 && e->transparentReserve == 0);
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 0 && e->transparentReserve == 0);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 0 && e->frameDiff == GIFENC_FRAMEDIFF_OFF);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_OFF, 4) == 1 && e->diffTolerance == 4);
+    e->frameDiff = GIFENC_FRAMEDIFF_ON; // already on (set past the setter): repeating succeeds
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 2) == 1);
+    CHECK(e->frameDiff == GIFENC_FRAMEDIFF_ON && e->diffTolerance == 2);
+    GifEncoder_destroy(e);
+
+    // With differencing on first, the shared palette reserves a slot and both setters accept.
+    e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (!e) return;
+    CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 1);
+    CHECK(fixPaletteWithAnalyze(e));
+    CHECK(GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 5) == 1 && e->diffTolerance == 5);
+    CHECK(GifEncoder_setTransparentReserve(e, 1) == 1 && e->transparentReserve == 1);
+    GifEncoder_destroy(e);
+}
+
 static void testFrameDiff() {
     testCompositor();
     testFrameDiffArguments();
@@ -2002,6 +2044,7 @@ static void testFrameDiff() {
     testFrameDiffToleranceDrift();
     testFrameDiffToleranceInsideRectangle();
     testFrameDiffAfterFixedPalette();
+    testSettersOnFixedPalette();
     testTransparentReserve();
     testFrameDiffWithTransparentColour();
     testFrameDiffReuseAfterFinish();

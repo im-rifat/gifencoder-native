@@ -109,8 +109,9 @@ int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int 
 // colour is set (GifEncoder_setTransparent) are written in full, as without differencing.
 // Keeps a copy of the displayed source pixels (width * height * 3 bytes) until finish().
 // Returns 0 (and changes nothing) for a NULL encoder, an unknown mode, a tolerance outside
-// 0..255, once a frame of the current stream has been written, or when enabling it after
-// GifEncoder_analyzePixels fixed a shared palette without the slot. Persists across finish().
+// 0..255, once a frame of the current stream has been written, or when switching it on (from
+// off) after GifEncoder_analyzePixels fixed a shared palette without the slot; repeating the
+// current mode succeeds. Persists across finish().
 int GifEncoder_setFrameDiff(GifEncoder* encoder, int mode, int tolerance);
 // Non-zero reserves one palette slot for the transparent colour: only pixels exactly equal to
 // it become transparent (by default, other pixels whose nearest palette entry is the one chosen
@@ -119,8 +120,8 @@ int GifEncoder_setFrameDiff(GifEncoder* encoder, int mode, int tolerance);
 // set before the first frame; with frame differencing on, the shared palette always reserves
 // it and a transparent colour uses it even without this setting. Returns 0 (and changes
 // nothing) for a NULL encoder, once a frame of the current stream has been written, or when
-// enabling it after GifEncoder_analyzePixels fixed a shared palette without the slot.
-// Persists across finish().
+// switching it on (from off) after GifEncoder_analyzePixels fixed a shared palette without the
+// slot; repeating the current value succeeds. Persists across finish().
 int GifEncoder_setTransparentReserve(GifEncoder* encoder, int enable);
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h);
 void GifEncoder_setPosition(GifEncoder* encoder, int x, int y);

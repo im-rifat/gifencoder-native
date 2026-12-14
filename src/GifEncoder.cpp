@@ -227,7 +227,9 @@ int GifEncoder_setFrameDiff(GifEncoder* encoder, int mode, int tolerance) {
     if (!encoder || !encoder->firstFrame) return 0;
     if (mode != GIFENC_FRAMEDIFF_OFF && mode != GIFENC_FRAMEDIFF_ON) return 0;
     if (tolerance < 0 || tolerance > 255) return 0;
-    if (mode == GIFENC_FRAMEDIFF_ON && sharedPaletteLacksSlot(encoder)) return 0;
+    // Only turning differencing on is refused, so repeating the current mode still succeeds.
+    if (mode == GIFENC_FRAMEDIFF_ON && encoder->frameDiff != GIFENC_FRAMEDIFF_ON &&
+        sharedPaletteLacksSlot(encoder)) return 0;
     encoder->frameDiff = mode;
     encoder->diffTolerance = tolerance;
     return 1;
@@ -235,7 +237,8 @@ int GifEncoder_setFrameDiff(GifEncoder* encoder, int mode, int tolerance) {
 
 int GifEncoder_setTransparentReserve(GifEncoder* encoder, int enable) {
     if (!encoder || !encoder->firstFrame) return 0;
-    if (enable && sharedPaletteLacksSlot(encoder)) return 0;
+    // Only turning the reservation on is refused, so repeating the current value still succeeds.
+    if (enable && !encoder->transparentReserve && sharedPaletteLacksSlot(encoder)) return 0;
     encoder->transparentReserve = enable ? 1 : 0;
     return 1;
 }
