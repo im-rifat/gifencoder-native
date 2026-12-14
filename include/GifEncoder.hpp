@@ -28,7 +28,7 @@ typedef struct {
     int delay;       // frame delay (hundredths)
     int started;     // ready to output frames
     FILE* outputStream;
-    uint8_t* pixels;         // BGR byte array from frame
+    uint8_t* pixels;         // internal BGR pixels, reordered from the caller's RGBA frame
     uint8_t* indexedPixels;  // converted frame indexed to palette
     int colorDepth;          // number of bit planes
     uint8_t* colorTab;       // RGB palette
@@ -73,6 +73,10 @@ void GifEncoder_setDelay(GifEncoder* encoder, int ms);
 void GifEncoder_setDispose(GifEncoder* encoder, int code);
 void GifEncoder_setRepeat(GifEncoder* encoder, int iter);
 void GifEncoder_setTransparent(GifEncoder* encoder, int c);
+// Adds a frame from a width x height RGBA buffer (4 bytes per pixel, R,G,B,A order, so
+// width * height * 4 bytes). The alpha channel is ignored; transparency is controlled by
+// GifEncoder_setTransparent and GifEncoder_setFrameDiff. Returns 0 on invalid arguments,
+// allocation failure, or a failed write.
 int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int height);
 int GifEncoder_finish(GifEncoder* encoder);
 void GifEncoder_setFrameRate(GifEncoder* encoder, float fps);
@@ -83,7 +87,8 @@ void GifEncoder_setDither(GifEncoder* encoder, int mode);
 // unknown mode, or once a frame of the current stream has been written. The mode persists
 // across finish(). Switching to GIFENC_PALETTE_LOCAL discards collected palette samples.
 int GifEncoder_setPaletteMode(GifEncoder* encoder, int mode);
-// GIFENC_PALETTE_GLOBAL only: samples a width x height BGR image into a bounded reservoir
+// GIFENC_PALETTE_GLOBAL only: samples a width x height RGBA image (4 bytes per pixel, R,G,B,A
+// order; alpha ignored) into a bounded reservoir
 // used to train the shared palette at the first addFrame. May be called any number of times
 // before the first frame of a stream; without samples the palette is trained on the first
 // frame alone. Training lowers the quality setting's sampling factor, down to 1, so that

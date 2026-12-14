@@ -14,6 +14,19 @@
 
 typedef std::vector<uint8_t> Bytes;
 
+// Reorders a BGR fixture buffer into the RGBA input the encoder takes (alpha opaque, ignored).
+// Allocates through the default operator new, so it does not perturb the library allocator counts.
+static Bytes bgrToRgba(const Bytes& bgr) {
+    Bytes out(bgr.size() / 3 * 4);
+    for (size_t i = 0, j = 0; i + 3 <= bgr.size(); i += 3, j += 4) {
+        out[j] = bgr[i + 2];     // R
+        out[j + 1] = bgr[i + 1]; // G
+        out[j + 2] = bgr[i];     // B
+        out[j + 3] = 255;        // A (ignored)
+    }
+    return out;
+}
+
 static int g_failures = 0;
 static int g_checks = 0;
 
@@ -133,7 +146,7 @@ static GifEncoder* createEncoder(const Config& c, FILE* f) {
     if (ok && c.frameDiff) ok = GifEncoder_setFrameDiff(e, GIFENC_FRAMEDIFF_ON, 0) == 1;
     if (ok && c.reserve) ok = GifEncoder_setTransparentReserve(e, 1) == 1;
     if (ok && c.samples) {
-        Bytes sample = makeFrame(3);
+        Bytes sample = bgrToRgba(makeFrame(3));
         ok = GifEncoder_addPaletteSample(e, &sample[0], kFrameW, kFrameH) == 1;
     }
     if (!ok || GifEncoder_startStream(e, f) != 1) {
@@ -169,8 +182,9 @@ static Bytes encodeReference(const Config& c, std::vector<long>* calls) {
     GifEncoder* e = createEncoder(c, f);
     if (e) {
         for (size_t i = 0; i < frames.size(); i++) {
+            Bytes rgba = bgrToRgba(frames[i]);
             armFailure(0);
-            CHECK(GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH) == 1);
+            CHECK(GifEncoder_addFrame(e, &rgba[0], kFrameW, kFrameH) == 1);
             (*calls)[i] = g_calls;
         }
         CHECK(GifEncoder_finish(e) == 1);
@@ -193,11 +207,12 @@ static void runFailureCase(const Config& c, size_t failFrame, long failCall, con
     CHECK(e != NULL);
     if (e) {
         for (size_t i = 0; i < frames.size(); i++) {
+            Bytes rgba = bgrToRgba(frames[i]);
             if (i == failFrame) {
                 const long before = streamSize(f);
                 const long live = g_live;
                 armFailure(failCall);
-                const int r = GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH);
+                const int r = GifEncoder_addFrame(e, &rgba[0], kFrameW, kFrameH);
                 disarm();
                 if (r != 0) {
                     fprintf(stderr, "dither=%d transparent=%d padded=%d palette=%d samples=%d diff=%d reserve=%d frame=%d call=%ld not reported\n",
@@ -208,7 +223,7 @@ static void runFailureCase(const Config& c, size_t failFrame, long failCall, con
                 CHECK(streamSize(f) == before);
                 CHECK(g_live <= live); // nothing allocated by the failed call is kept
             }
-            CHECK(GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH) == 1);
+            CHECK(GifEncoder_addFrame(e, &rgba[0], kFrameW, kFrameH) == 1);
         }
         CHECK(GifEncoder_finish(e) == 1);
         CHECK(readAll(f) == reference);
@@ -278,7 +293,7 @@ static Bytes encodeWithSamples(int failSample, long failCall, long* sampleCalls)
         CHECK(GifEncoder_startStream(e, f) == 1);
         for (int s = 0; s < 2; s++) {
             const int w = kSampleSizes[s][0], h = kSampleSizes[s][1];
-            Bytes px = makeSample(w, h, s);
+            Bytes px = bgrToRgba(makeSample(w, h, s));
             if (s == failSample && failCall > 0) {
                 const long live = g_live;
                 armFailure(failCall);
@@ -291,7 +306,7 @@ static Bytes encodeWithSamples(int failSample, long failCall, long* sampleCalls)
             if (sampleCalls) sampleCalls[s] = g_calls;
         }
         for (int i = 1; i <= 2; i++) {
-            Bytes frame = makeFrame(i);
+            Bytes frame = bgrToRgba(makeFrame(i));
             CHECK(GifEncoder_addFrame(e, &frame[0], kFrameW, kFrameH) == 1);
         }
         CHECK(GifEncoder_finish(e) == 1);

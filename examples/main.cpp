@@ -38,20 +38,21 @@ int main() {
     // 3. Define the inclusive range [0, 255]
     std::uniform_int_distribution<int> distrib(0, 255); 
 
-    std::vector<uint8_t> frameData(width * height * 3);
+    std::vector<uint8_t> frameData(width * height * 4);
     const int numFrames = 100;
 
     for (int frame = 0; frame < numFrames; ++frame) {
-        // Dynamically calculate BGR values based on the current frame (0 to 9)
-        // This creates a smooth transition from Red -> Green -> Blue
+        // Pick a random colour for this frame. Input is RGBA (4 bytes per pixel); the
+        // alpha channel is ignored by the encoder.
         uint8_t r = distrib(gen);
         uint8_t g = distrib(gen);
         uint8_t b = distrib(gen);
 
-        for (size_t i = 0; i < frameData.size(); i += 3) {
-            frameData[i]     = b; // Blue
+        for (size_t i = 0; i < frameData.size(); i += 4) {
+            frameData[i]     = r; // Red
             frameData[i + 1] = g; // Green
-            frameData[i + 2] = r; // Red
+            frameData[i + 2] = b; // Blue
+            frameData[i + 3] = 255; // Alpha (ignored)
         }
 
         // Add the dynamically generated frame to the encoder

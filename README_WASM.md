@@ -30,6 +30,9 @@ emcc src/GifEncoder.cpp src/NeuQuant.cpp src/lzwencoder.cpp \
   -o html_examples/gifencoder.js
 ```
 
+> [!IMPORTANT]
+> The `gifencoder.wasm`/`gifencoder.js` committed in `html_examples/` were built before the input format changed from BGR to RGBA. Recompile them with the command above so the demo feeds the current `addFrame`/`addPaletteSample` the RGBA (4 bytes per pixel, alpha ignored) buffers they now expect.
+
 ### 💡 Why these flags are critical:
 * **`-s FORCE_FILESYSTEM=1`**: Compiles and forces the virtual file system (`FS`). This is required because the C++ encoder writes to a `FILE*` on disk, which gets written to Emscripten's virtual memory file system (MEMFS).
 * **`_malloc` & `_free`**: Exporting these memory allocator functions is required so JavaScript can allocate chunks on the WebAssembly heap.
@@ -93,17 +96,17 @@ class WasmGifEncoder {
 ```
 
 ### 2. Pass Pixel Buffers safely (Heap Allocation)
-Since raw frame buffers are large ($200 \times 200 \times 3 = 120,000$ bytes), they will overflow Emscripten's call stack if passed as temporary arguments. They must be allocated directly on the WebAssembly **heap** using `_malloc`:
+Frames are RGBA (4 bytes per pixel, `R,G,B,A` order; the alpha channel is ignored), so a buffer is `width * height * 4` bytes — the exact layout of a Canvas `ImageData.data`. Since raw frame buffers are large ($200 \times 200 \times 4 = 160,000$ bytes), they will overflow Emscripten's call stack if passed as temporary arguments. They must be allocated directly on the WebAssembly **heap** using `_malloc`:
 
 ```javascript
-addFrame(bgrUint8Array, width, height) {
-  const size = bgrUint8Array.length;
+addFrame(rgbaUint8Array, width, height) {
+  const size = rgbaUint8Array.length;
   
   // 1. Allocate space on the WASM heap
   const heapBufferPtr = this.Module._malloc(size);
   
   // 2. Copy the JS array data into the WASM heap
-  this.Module.HEAPU8.set(bgrUint8Array, heapBufferPtr);
+  this.Module.HEAPU8.set(rgbaUint8Array, heapBufferPtr);
   
   // 3. Call native C++ addFrame using the heap address pointer
   const ok = this.addFrameRaw(this.encoderPtr, heapBufferPtr, width, height);
@@ -117,9 +120,9 @@ addFrame(bgrUint8Array, width, height) {
 With a shared palette (`setPaletteMode(ptr, 1)`, i.e. `GIFENC_PALETTE_GLOBAL`), you can pass frames as palette samples before the first `addFrame` so that one palette covers every scene. Samples use the same heap pattern; the encoder copies what it keeps, so free the buffer right after the call:
 
 ```javascript
-addPaletteSample(bgrUint8Array, width, height) {
-  const ptr = this.Module._malloc(bgrUint8Array.length);
-  this.Module.HEAPU8.set(bgrUint8Array, ptr);
+addPaletteSample(rgbaUint8Array, width, height) {
+  const ptr = this.Module._malloc(rgbaUint8Array.length);
+  this.Module.HEAPU8.set(rgbaUint8Array, ptr);
   const ok = this.addPaletteSampleRaw(this.encoderPtr, ptr, width, height);
   this.Module._free(ptr);
   return ok === 1; // false after the first addFrame, or when the mode is not GLOBAL

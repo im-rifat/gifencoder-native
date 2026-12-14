@@ -92,14 +92,14 @@
         this.startFile(this.encoderPtr, this.filename);
       }
 
-      addFrame(bgrUint8Array, width, height) {
-        const size = bgrUint8Array.length;
-        
+      addFrame(rgbaUint8Array, width, height) {
+        const size = rgbaUint8Array.length;
+
         // Allocate space on the WASM heap using the exported _malloc function
         const heapBufferPtr = this.Module._malloc(size);
-        
+
         // Copy JavaScript Uint8Array into WASM linear heap memory
-        this.Module.HEAPU8.set(bgrUint8Array, heapBufferPtr);
+        this.Module.HEAPU8.set(rgbaUint8Array, heapBufferPtr);
         
         // Call C++ addFrame
         const ok = this.addFrameRaw(this.encoderPtr, heapBufferPtr, width, height);
@@ -127,20 +127,23 @@
         const encoder = new WasmGifEncoder(Module);
         encoder.init(width, height, 500, 0); // 500ms delay, infinite loop
 
+        // Frames are RGBA (4 bytes per pixel; the alpha byte is ignored by the encoder).
         // Frame 1: Pure Red
-        const frame1 = new Uint8Array(width * height * 3);
-        for (let i = 0; i < frame1.length; i += 3) {
-          frame1[i]     = 0;   // Blue
+        const frame1 = new Uint8Array(width * height * 4);
+        for (let i = 0; i < frame1.length; i += 4) {
+          frame1[i]     = 255; // Red
           frame1[i + 1] = 0;   // Green
-          frame1[i + 2] = 255; // Red
+          frame1[i + 2] = 0;   // Blue
+          frame1[i + 3] = 255; // Alpha (ignored)
         }
 
         // Frame 2: Pure Blue
-        const frame2 = new Uint8Array(width * height * 3);
-        for (let i = 0; i < frame2.length; i += 3) {
-          frame2[i]     = 255; // Blue
+        const frame2 = new Uint8Array(width * height * 4);
+        for (let i = 0; i < frame2.length; i += 4) {
+          frame2[i]     = 0;   // Red
           frame2[i + 1] = 0;   // Green
-          frame2[i + 2] = 0;   // Red
+          frame2[i + 2] = 255; // Blue
+          frame2[i + 3] = 255; // Alpha (ignored)
         }
 
         encoder.addFrame(frame1, width, height);
