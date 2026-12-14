@@ -70,8 +70,10 @@
         this.setDelay = this.Module.cwrap('GifEncoder_setDelay', 'void', ['number', 'number']);
         this.setRepeat = this.Module.cwrap('GifEncoder_setRepeat', 'void', ['number', 'number']);
         this.startFile = this.Module.cwrap('GifEncoder_startFile', 'number', ['number', 'string']);
-        // Undefined when the module was built without _GifEncoder_setDither in EXPORTED_FUNCTIONS
-        this.setDither = this.Module.cwrap('GifEncoder_setDither', 'void', ['number', 'number']);
+        // Feature-detect: modules built without _GifEncoder_setDither in EXPORTED_FUNCTIONS lack it
+        this.setDither = typeof this.Module._GifEncoder_setDither === 'function'
+          ? this.Module.cwrap('GifEncoder_setDither', 'void', ['number', 'number'])
+          : null;
 
         // Pass pixel data as a 'number' (pointer) referencing the WASM heap
         this.addFrameRaw = this.Module.cwrap('GifEncoder_addFrame', 'number', ['number', 'number', 'number', 'number']);

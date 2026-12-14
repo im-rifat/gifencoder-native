@@ -3,30 +3,43 @@
 #include <stdio.h>
 #include <limits.h>
 
-/* Helper: grow the internal outs buffer */
-static void outs_ensure_capacity(LZWEncoder *encoder, size_t extra) {
-    if (encoder->outs_len + extra <= encoder->outs_cap) return;
+/* An allocation failure is recorded without changing the public struct: the output
+   buffer is released and outs_cap is set to this marker while outs_buf is NULL. Later
+   appends are dropped and LZW_encode returns NULL. */
+static const size_t OUTS_FAILED = (size_t)-1;
+
+static int outs_failed(const LZWEncoder *encoder) {
+    return encoder->outs_buf == NULL && encoder->outs_cap == OUTS_FAILED;
+}
+
+/* Helper: grow the internal outs buffer. Returns 0 if the buffer is unavailable. */
+static int outs_ensure_capacity(LZWEncoder *encoder, size_t extra) {
+    if (outs_failed(encoder)) return 0;
+    if (encoder->outs_len + extra <= encoder->outs_cap) return 1;
     size_t newcap = encoder->outs_cap ? encoder->outs_cap * 2 : 1024;
     while (encoder->outs_len + extra > newcap) newcap *= 2;
     uint8_t *n = (uint8_t*)realloc(encoder->outs_buf, newcap);
     if (!n) {
-        /* allocation failure -> abort */
-        fprintf(stderr, "LZWEncoder: out of memory\n");
-        exit(1);
+        free(encoder->outs_buf);
+        encoder->outs_buf = NULL;
+        encoder->outs_len = 0;
+        encoder->outs_cap = OUTS_FAILED;
+        return 0;
     }
     encoder->outs_buf = n;
     encoder->outs_cap = newcap;
+    return 1;
 }
 
 /* Append single byte to outs */
 static void outs_append_byte(LZWEncoder *encoder, uint8_t b) {
-    outs_ensure_capacity(encoder, 1);
+    if (!outs_ensure_capacity(encoder, 1)) return;
     encoder->outs_buf[encoder->outs_len++] = b;
 }
 
 /* Append multiple bytes to outs */
 static void outs_append_bytes(LZWEncoder *encoder, const uint8_t *buf, size_t len) {
-    outs_ensure_capacity(encoder, len);
+    if (!outs_ensure_capacity(encoder, len)) return;
     memcpy(encoder->outs_buf + encoder->outs_len, buf, len);
     encoder->outs_len += len;
 }
@@ -220,8 +233,10 @@ static void compress(LZWEncoder *encoder, int init_bits) {
 
 /* Public encode function: returns malloc'd buffer and sets outLen */
 uint8_t *LZW_encode(LZWEncoder *encoder, size_t *outLen) {
-    /* Reset output buffer */
+    /* Reset output buffer (and any earlier allocation failure) */
     encoder->outs_len = 0;
+    if (outs_failed(encoder)) encoder->outs_cap = 0;
+    if (outLen) *outLen = 0;
 
     /* Write initial code size byte */
     outs_append_byte(encoder, (uint8_t)encoder->initCodeSize);
@@ -235,15 +250,12 @@ uint8_t *LZW_encode(LZWEncoder *encoder, size_t *outLen) {
     /* write block terminator (zero-length block) */
     outs_append_byte(encoder, 0);
 
+    if (outs_failed(encoder) || encoder->outs_len == 0) return NULL;
+
     /* return buffer (caller must free) */
     uint8_t *ret = (uint8_t*)malloc(encoder->outs_len);
-    if (!ret && encoder->outs_len > 0) {
-        fprintf(stderr, "LZWEncoder: out of memory (return buffer)\n");
-        exit(1);
-    }
-    if (encoder->outs_len > 0) {
-        memcpy(ret, encoder->outs_buf, encoder->outs_len);
-    }
+    if (!ret) return NULL;
+    memcpy(ret, encoder->outs_buf, encoder->outs_len);
     if (outLen) *outLen = encoder->outs_len;
     return ret;
 }

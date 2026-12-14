@@ -3,6 +3,7 @@
 // depend on encoder internals.
 
 #include "GifEncoder.hpp"
+#include "../src/FrameLimits.hpp"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -671,6 +672,115 @@ static void testDitherTransparency() {
         CHECK(mismatches == 0);
     }
 }
+
+// The size predicate uses only int arithmetic, so checking it against a 64-bit reference
+// here also covers 32-bit size_t targets such as wasm32.
+static void testFrameSizePredicate() {
+    const int hs[] = { 1, 2, 3, 7, 255, 256, 4096, 10922, 10923, 21845, 21846, 32768, 65534, 65535 };
+    for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++) {
+        const int h = hs[i];
+        const int edge = (int)((uint64_t)INT_MAX / (3u * (uint64_t)h));
+        const int ws[] = { 1, edge - 1, edge, edge + 1, 65535, 65536, -1, 0 };
+        for (size_t j = 0; j < sizeof(ws) / sizeof(ws[0]); j++) {
+            const int w = ws[j];
+            const bool expected = w > 0 && w <= 65535 && (uint64_t)w * (uint64_t)h * 3u <= (uint64_t)INT_MAX;
+            CHECK((isValidFrameSize(w, h) != 0) == expected);
+            CHECK((isValidFrameSize(h, w) != 0) == expected);
+        }
+    }
+    // 65535 x 21846 x 3 wraps to 65534 in 32-bit arithmetic; it must still be rejected.
+    CHECK((uint32_t)(65535u * 21846u * 3u) == 65534u);
+    CHECK(!isValidFrameSize(65535, 21846));
+
+    GifEncoder* e = GifEncoder_create();
+    FILE* f = tmpfile();
+    CHECK(e != NULL && f != NULL);
+    if (e && f) {
+        uint8_t px[3] = { 0, 0, 0 };
+        CHECK(GifEncoder_startStream(e, f) == 1);
+        CHECK(GifEncoder_addFrame(e, px, 65535, 21846) == 0);
+        GifEncoder_setSize(e, 65535, 21846);
+        CHECK(GifEncoder_addFrame(e, px, 1, 1) == 0);
+        GifEncoder_finish(e);
+    }
+    if (f) fclose(f);
+    GifEncoder_destroy(e);
+}
+
+// Crop and pad with dithering on or off and an optional transparent colour. The frame's
+// top-left w x h region is green (the transparent key when enabled); the encoder canvas
+// is canvasW x canvasH, so padding (if any) is black and must never become transparent.
+static void testCropPadMode(int dither, bool transparent, int canvasW, int canvasH) {
+    const int fw = 8, fh = 6;
+    Frame src = makeSolid(fw, fh, 0, 255, 0);
+    if (canvasW < fw || canvasH < fh) {
+        // Larger frame: only the kept region is green; the rest is red and must be cropped.
+        src = makeSolid(fw, fh, 0, 0, 255);
+        for (int y = 0; y < std::min(fh, canvasH); y++)
+            for (int x = 0; x < std::min(fw, canvasW); x++) {
+                uint8_t* p = &src.bgr[((size_t)y * fw + x) * 3];
+                p[0] = 0; p[1] = 255; p[2] = 0;
+            }
+    }
+    EncodeOptions opt;
+    opt.dither = dither;
+    opt.sizeW = canvasW;
+    opt.sizeH = canvasH;
+    opt.quality = 1;
+    if (transparent) opt.transparent = 0x00FF00;
+    DecodedGif d;
+    Bytes bgr;
+    CHECK(encodeAndDecodeSingle(src, opt, &d, &bgr));
+    if (d.frames.size() != 1) return;
+    const DecodedFrame& fr = d.frames[0];
+    CHECK(fr.w == canvasW && fr.h == canvasH);
+    CHECK(transparent == (fr.transparent >= 0));
+    int badColour = 0, badTransparency = 0;
+    for (int y = 0; y < canvasH; y++)
+        for (int x = 0; x < canvasW; x++) {
+            const size_t i = (size_t)y * canvasW + x;
+            const bool inside = x < fw && y < fh;
+            const int expected[3] = { 0, inside ? 255 : 0, 0 };
+            for (int c = 0; c < 3; c++)
+                if (absDiff(bgr[i * 3 + c], expected[c]) > 16) badColour++;
+            if (transparent && ((fr.indices[i] == fr.transparent) != inside)) badTransparency++;
+        }
+    if (badColour || badTransparency) {
+        fprintf(stderr, "crop/pad dither=%d transparent=%d canvas=%dx%d: colour %d, transparency %d\n",
+                dither, (int)transparent, canvasW, canvasH, badColour, badTransparency);
+    }
+    CHECK(badColour == 0);
+    CHECK(badTransparency == 0);
+}
+
+static void testCropPadModes() {
+    const int modes[] = { GIFENC_DITHER_NONE, GIFENC_DITHER_FLOYD_STEINBERG };
+    for (size_t m = 0; m < 2; m++)
+        for (int t = 0; t < 2; t++) {
+            testCropPadMode(modes[m], t != 0, 16, 12); // frame smaller than canvas
+            testCropPadMode(modes[m], t != 0, 5, 4);   // frame larger than canvas
+        }
+}
+
+// A failed write leaves the stream corrupt, so addFrame and finish keep reporting failure.
+static void testWriteFailureIsSticky() {
+    FILE* f = fopen("/dev/null", "r"); // writes fail and set the error indicator
+    if (!f) {
+        fprintf(stderr, "skipping write-failure test: /dev/null unavailable\n");
+        return;
+    }
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (e) {
+        Frame fr = makeGradient(8, 8);
+        CHECK(GifEncoder_startStream(e, f) == 1);
+        CHECK(GifEncoder_addFrame(e, &fr.bgr[0], 8, 8) == 0);
+        CHECK(GifEncoder_addFrame(e, &fr.bgr[0], 8, 8) == 0);
+        CHECK(GifEncoder_finish(e) == 0);
+        GifEncoder_destroy(e);
+    }
+    fclose(f);
+}
 #endif
 
 #ifdef GIFENC_PRINT_GOLDEN
@@ -698,6 +808,9 @@ int main() {
     testDitherExtremeInputs();
     testDitherReducesBanding();
     testDitherTransparency();
+    testFrameSizePredicate();
+    testCropPadModes();
+    testWriteFailureIsSticky();
 
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);

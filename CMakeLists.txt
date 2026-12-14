@@ -4,7 +4,16 @@ project(GifEncoder VERSION 1.0.0 LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(GIFENCODER_ENABLE_WARNINGS "Compile with -Wall -Wextra" OFF)
-option(GIFENCODER_BUILD_TESTS "Build the gifencoder_tests executable and register it with CTest" ON)
+# Tests default ON only for top-level native builds: projects that add this one as a
+# subdirectory should not inherit its tests, and the threaded test needs pthreads,
+# which Emscripten builds do not enable by default.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT EMSCRIPTEN)
+    set(GIFENCODER_BUILD_TESTS_DEFAULT ON)
+else()
+    set(GIFENCODER_BUILD_TESTS_DEFAULT OFF)
+endif()
+option(GIFENCODER_BUILD_TESTS "Build the gifencoder_tests executable and register it with CTest"
+       ${GIFENCODER_BUILD_TESTS_DEFAULT})
 # Define source and header locations
 set(HEADERS
     include/GifEncoder.hpp

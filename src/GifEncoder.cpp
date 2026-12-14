@@ -7,18 +7,8 @@
 #include "GifEncoder.hpp"
 #include "lzwencoder.hpp"
 #include "NeuQuant.hpp"
+#include "FrameLimits.hpp"
 #include <limits.h>
-
-// GIF stores dimensions as 16-bit values.
-static const int kMaxGifDimension = 0xFFFF;
-
-// Accepts dimensions that fit a GIF and whose BGR byte count (w * h * 3) fits in an int,
-// which NeuQuant and the LZW encoder use for lengths.
-static int isValidFrameSize(int width, int height) {
-    if (width <= 0 || height <= 0) return 0;
-    if (width > kMaxGifDimension || height > kMaxGifDimension) return 0;
-    return (size_t)width * (size_t)height * 3 <= (size_t)INT_MAX;
-}
 
 static void releaseFrameBuffers(GifEncoder* encoder) {
     free(encoder->pixels);
@@ -152,7 +142,9 @@ int GifEncoder_finish(GifEncoder* encoder) {
     int ok = 1;
     encoder->started = 0;
     GifEncoder_writeByte(encoder, 0x3b); // GIF trailer
-    if (encoder->closeStream && encoder->outputStream) fclose(encoder->outputStream);
+    // The stream's error indicator is sticky, so any earlier failed write is reported here.
+    if (encoder->outputStream && ferror(encoder->outputStream)) ok = 0;
+    if (encoder->closeStream && encoder->outputStream && fclose(encoder->outputStream) != 0) ok = 0;
     encoder->outputStream = NULL;
     if (encoder->pixels) { free(encoder->pixels); encoder->pixels = NULL; }
     if (encoder->indexedPixels) { free(encoder->indexedPixels); encoder->indexedPixels = NULL; }
@@ -350,6 +342,7 @@ static int ditherFloydSteinberg(GifEncoder* encoder) {
 // Returns 0 on allocation failure; buffers stay owned by the encoder either way.
 static int analyzeFramePixels(GifEncoder* encoder) {
     if (!encoder->pixels) return 0;
+    if (!isValidFrameSize(encoder->width, encoder->height)) return 0;
 
     int len = encoder->width * encoder->height * 3;
     int nPix = len / 3;
@@ -500,21 +493,37 @@ void GifEncoder_writeImageDesc(GifEncoder* encoder) {
     }
 }
 
-// Write pixel data using LZW encoder
-// Returns 0 if the LZW encoder cannot be allocated or the data cannot be written.
-static int writeFramePixels(GifEncoder* encoder) {
-    if (!encoder->indexedPixels || !encoder->outputStream) return 0;
+// LZW-compresses indexedPixels. Returns a malloc'd buffer of GIF image data sub-blocks
+// (caller frees), or NULL on allocation failure.
+static uint8_t* encodeFramePixels(GifEncoder* encoder, size_t* encodedSize) {
+    *encodedSize = 0;
+    if (!encoder->indexedPixels) return NULL;
 
     LZWEncoder* lzw = LZWEncoder_init(encoder->width, encoder->height, encoder->indexedPixels, encoder->colorDepth);
-    if (!lzw) return 0;
+    if (!lzw) return NULL;
 
-    size_t encodedSize = 0;
-    uint8_t* encodedData = LZW_encode(lzw, &encodedSize);
-    int ok = encodedData && encodedSize > 0 &&
-             fwrite(encodedData, 1, encodedSize, encoder->outputStream) == encodedSize;
-
-    free(encodedData);
+    uint8_t* encodedData = LZW_encode(lzw, encodedSize);
     LZWEncoder_free(lzw);
+    if (encodedData && *encodedSize == 0) {
+        free(encodedData);
+        encodedData = NULL;
+    }
+    return encodedData;
+}
+
+static int writeEncodedPixels(GifEncoder* encoder, const uint8_t* data, size_t size) {
+    return fwrite(data, 1, size, encoder->outputStream) == size && !ferror(encoder->outputStream);
+}
+
+// Write pixel data using LZW encoder
+// Returns 0 if encoding fails or the data cannot be written.
+static int writeFramePixels(GifEncoder* encoder) {
+    if (!encoder->outputStream) return 0;
+    size_t encodedSize = 0;
+    uint8_t* encodedData = encodeFramePixels(encoder, &encodedSize);
+    if (!encodedData) return 0;
+    int ok = writeEncodedPixels(encoder, encodedData, encodedSize);
+    free(encodedData);
     return ok;
 }
 
@@ -527,6 +536,8 @@ void GifEncoder_writePixels(GifEncoder* encoder) {
 
 int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int height) {
     if (!encoder || !pixel || !encoder->started) return 0;
+    // A failed earlier write leaves the stream corrupt; keep reporting failure.
+    if (!encoder->outputStream || ferror(encoder->outputStream)) return 0;
     if (!isValidFrameSize(width, height)) return 0;
 
     if (!encoder->sizeSet) GifEncoder_setSize(encoder, width, height);
@@ -534,6 +545,14 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
 
     releaseFrameBuffers(encoder);
     if (!copyFramePixels(encoder, pixel, width, height) || !analyzeFramePixels(encoder)) {
+        releaseFrameBuffers(encoder);
+        return 0;
+    }
+
+    // Compress before writing any bytes so an allocation failure leaves the stream unchanged.
+    size_t encodedSize = 0;
+    uint8_t* encodedData = encodeFramePixels(encoder, &encodedSize);
+    if (!encodedData) {
         releaseFrameBuffers(encoder);
         return 0;
     }
@@ -550,7 +569,8 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
 
     if (!encoder->firstFrame) GifEncoder_writePalette(encoder);
 
-    int ok = writeFramePixels(encoder);
+    int ok = writeEncodedPixels(encoder, encodedData, encodedSize);
+    free(encodedData);
 
     encoder->firstFrame = 0;
     releaseFrameBuffers(encoder);
