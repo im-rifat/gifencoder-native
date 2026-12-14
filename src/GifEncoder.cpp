@@ -10,6 +10,56 @@
 #include "FrameLimits.hpp"
 #include <limits.h>
 
+// -------------------- Shared palette state --------------------
+
+// Upper bound on the pixels kept for training a shared palette (768 KiB of BGR). At the
+// default quality NeuQuant learns from about a tenth of them, as for one 512x512 frame.
+static const int kPaletteSampleCapacity = 1 << 18;
+static const uint64_t kPaletteSampleSeed = 0x9E3779B97F4A7C15ULL;
+
+// Uniform reservoir of BGR pixels drawn from every GifEncoder_addPaletteSample call.
+struct PaletteSamples {
+    uint8_t* bgr;
+    int count;     // pixels stored
+    int capacity;  // pixels allocated, at most kPaletteSampleCapacity
+    uint64_t seen; // pixels offered so far
+    uint64_t rng;  // splitmix64 state; integer-only so output matches on every platform
+};
+
+// Shared palette of a GIFENC_PALETTE_GLOBAL stream, fixed once the first frame is written.
+struct GlobalPalette {
+    NeuQuant network; // trained network, kept for NeuQuant_map
+    uint8_t rgb[256 * 3];
+};
+
+static uint64_t nextRandom(uint64_t* state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void freePaletteSamples(GifEncoder* encoder) {
+    PaletteSamples* samples = (PaletteSamples*)encoder->paletteSamples;
+    if (samples) {
+        free(samples->bgr);
+        free(samples);
+    }
+    encoder->paletteSamples = NULL;
+}
+
+static void freeSharedPaletteState(GifEncoder* encoder) {
+    freePaletteSamples(encoder);
+    free(encoder->globalPalette);
+    encoder->globalPalette = NULL;
+}
+
+// Makes `pending` (trained for the first frame) the stream's shared palette.
+static void adoptGlobalPalette(GifEncoder* encoder, GlobalPalette* pending) {
+    encoder->globalPalette = pending;
+    freePaletteSamples(encoder);
+}
+
 static void releaseFrameBuffers(GifEncoder* encoder) {
     free(encoder->pixels);
     encoder->pixels = NULL;
@@ -69,6 +119,9 @@ GifEncoder* GifEncoder_create() {
     encoder->sizeSet = 0;
     encoder->sample = 10;
     encoder->dither = GIFENC_DITHER_NONE;
+    encoder->paletteMode = GIFENC_PALETTE_LOCAL;
+    encoder->globalPalette = NULL;
+    encoder->paletteSamples = NULL;
     return encoder;
 }
 
@@ -77,6 +130,7 @@ void GifEncoder_destroy(GifEncoder* encoder) {
         if (encoder->pixels) free(encoder->pixels);
         if (encoder->indexedPixels) free(encoder->indexedPixels);
         if (encoder->colorTab) free(encoder->colorTab);
+        freeSharedPaletteState(encoder);
         free(encoder);
     }
 }
@@ -108,6 +162,62 @@ void GifEncoder_setQuality(GifEncoder* encoder, int quality) {
 void GifEncoder_setDither(GifEncoder* encoder, int mode) {
     if (!encoder) return;
     encoder->dither = mode == GIFENC_DITHER_FLOYD_STEINBERG ? mode : GIFENC_DITHER_NONE;
+}
+
+int GifEncoder_setPaletteMode(GifEncoder* encoder, int mode) {
+    if (!encoder || !encoder->firstFrame) return 0;
+    if (mode != GIFENC_PALETTE_LOCAL && mode != GIFENC_PALETTE_GLOBAL) return 0;
+    if (mode == GIFENC_PALETTE_LOCAL) freeSharedPaletteState(encoder);
+    encoder->paletteMode = mode;
+    return 1;
+}
+
+int GifEncoder_addPaletteSample(GifEncoder* encoder, const uint8_t* pixels, int width, int height) {
+    if (!encoder || !pixels || !isValidFrameSize(width, height)) return 0;
+    if (encoder->paletteMode != GIFENC_PALETTE_GLOBAL || !encoder->firstFrame) return 0;
+    // A palette adopted through GifEncoder_analyzePixels is already fixed.
+    if (encoder->globalPalette) return 0;
+
+    PaletteSamples* samples = (PaletteSamples*)encoder->paletteSamples;
+    const int created = samples == NULL;
+    if (created) {
+        samples = (PaletteSamples*)calloc(1, sizeof(PaletteSamples));
+        if (!samples) return 0;
+        samples->rng = kPaletteSampleSeed;
+    }
+
+    // Grow before sampling so an allocation failure leaves the reservoir unchanged.
+    // count <= 2^18 and nPix <= INT_MAX / 3, so the sum cannot overflow.
+    const int nPix = width * height;
+    const int room = kPaletteSampleCapacity - samples->count;
+    const int fill = nPix < room ? nPix : room;
+    const int needed = samples->count + fill;
+    if (needed > samples->capacity) {
+        int grown = samples->capacity * 2;
+        if (grown > kPaletteSampleCapacity) grown = kPaletteSampleCapacity;
+        if (grown < needed) grown = needed;
+        uint8_t* bgr = (uint8_t*)realloc(samples->bgr, (size_t)grown * 3);
+        if (!bgr) {
+            if (created) free(samples);
+            return 0;
+        }
+        samples->bgr = bgr;
+        samples->capacity = grown;
+    }
+    encoder->paletteSamples = samples;
+
+    // Algorithm R: the reservoir stays a uniform sample of every pixel offered.
+    memcpy(samples->bgr + (size_t)samples->count * 3, pixels, (size_t)fill * 3);
+    samples->count += fill;
+    samples->seen += (uint64_t)fill;
+    for (int i = fill; i < nPix; i++) {
+        const uint64_t slot = nextRandom(&samples->rng) % (samples->seen + 1);
+        if (slot < (uint64_t)kPaletteSampleCapacity) {
+            memcpy(samples->bgr + (size_t)slot * 3, pixels + (size_t)i * 3, 3);
+        }
+        samples->seen++;
+    }
+    return 1;
 }
 
 void GifEncoder_setSize(GifEncoder* encoder, int w, int h) {
@@ -155,6 +265,7 @@ int GifEncoder_finish(GifEncoder* encoder) {
     if (encoder->pixels) { free(encoder->pixels); encoder->pixels = NULL; }
     if (encoder->indexedPixels) { free(encoder->indexedPixels); encoder->indexedPixels = NULL; }
     if (encoder->colorTab) { free(encoder->colorTab); encoder->colorTab = NULL; }
+    freeSharedPaletteState(encoder);
     encoder->transIndex = 0;
     encoder->firstFrame = 1;
     encoder->closeStream = 0;
@@ -345,8 +456,12 @@ static int ditherFloydSteinberg(GifEncoder* encoder) {
 }
 
 // Builds the palette and index buffer from encoder->pixels (width x height BGR).
-// Returns 0 on allocation failure; buffers stay owned by the encoder either way.
-static int analyzeFramePixels(GifEncoder* encoder) {
+// In GIFENC_PALETTE_GLOBAL mode the first frame trains the shared palette (from the
+// collected samples, else from the frame) and returns it in *pending for the caller to
+// adopt once the frame is safely encoded; later frames reuse it. Returns 0 on allocation
+// failure; buffers stay owned by the encoder and the caller frees *pending either way.
+static int analyzeFramePixels(GifEncoder* encoder, GlobalPalette** pending) {
+    *pending = NULL;
     if (!encoder->pixels) return 0;
     if (!isValidFrameSize(encoder->width, encoder->height)) return 0;
 
@@ -356,19 +471,45 @@ static int analyzeFramePixels(GifEncoder* encoder) {
     encoder->indexedPixels = (uint8_t*)malloc(nPix);
     if (!encoder->indexedPixels) return 0;
 
+    const int global = encoder->paletteMode == GIFENC_PALETTE_GLOBAL;
+    GlobalPalette* shared = global ? (GlobalPalette*)encoder->globalPalette : NULL;
     NeuQuant nq = NeuQuant();
-    NeuQuant_init(&nq, encoder->pixels, len, encoder->sample);
-
+    NeuQuant* network = &nq;
     free(encoder->colorTab);
-    encoder->colorTab = NeuQuant_process(&nq); // RGB palette
-    if (!encoder->colorTab) return 0;
+    encoder->colorTab = NULL;
 
-    // convert BGR to RGB
-    for (int i = 0; i < 256*3; i += 3) {
-        uint8_t temp = encoder->colorTab[i];
-        encoder->colorTab[i] = encoder->colorTab[i + 2];
-        encoder->colorTab[i + 2] = temp;
-        encoder->usedEntry[i / 3] = 0;
+    if (shared) {
+        encoder->colorTab = (uint8_t*)malloc(256 * 3);
+        if (!encoder->colorTab) return 0;
+        memcpy(encoder->colorTab, shared->rgb, 256 * 3);
+        memset(encoder->usedEntry, 0, sizeof(encoder->usedEntry));
+        network = &shared->network;
+    } else {
+        const PaletteSamples* samples = global ? (const PaletteSamples*)encoder->paletteSamples : NULL;
+        if (samples && samples->count > 0) {
+            NeuQuant_init(&nq, samples->bgr, samples->count * 3, encoder->sample);
+        } else {
+            NeuQuant_init(&nq, encoder->pixels, len, encoder->sample);
+        }
+
+        encoder->colorTab = NeuQuant_process(&nq); // RGB palette
+        if (!encoder->colorTab) return 0;
+
+        // convert BGR to RGB
+        for (int i = 0; i < 256*3; i += 3) {
+            uint8_t temp = encoder->colorTab[i];
+            encoder->colorTab[i] = encoder->colorTab[i + 2];
+            encoder->colorTab[i + 2] = temp;
+            encoder->usedEntry[i / 3] = 0;
+        }
+
+        if (global) {
+            *pending = (GlobalPalette*)malloc(sizeof(GlobalPalette));
+            if (!*pending) return 0;
+            (*pending)->network = nq;
+            (*pending)->network.thepicture = NULL; // training input is not retained
+            memcpy((*pending)->rgb, encoder->colorTab, 256 * 3);
+        }
     }
 
     // map pixels to palette
@@ -378,7 +519,7 @@ static int analyzeFramePixels(GifEncoder* encoder) {
     } else {
         int k = 0;
         for (int i = 0; i < nPix; i++) {
-            int index = NeuQuant_map(&nq, encoder->pixels[k], encoder->pixels[k+1], encoder->pixels[k+2]);
+            int index = NeuQuant_map(network, encoder->pixels[k], encoder->pixels[k+1], encoder->pixels[k+2]);
             k += 3;
             encoder->usedEntry[index] = 1;
             encoder->indexedPixels[i] = (uint8_t)index;
@@ -399,7 +540,12 @@ static int analyzeFramePixels(GifEncoder* encoder) {
 
 void GifEncoder_analyzePixels(GifEncoder* encoder) {
     if (!encoder || !encoder->pixels) return;
-    analyzeFramePixels(encoder);
+    GlobalPalette* pending = NULL;
+    if (analyzeFramePixels(encoder, &pending) && pending) {
+        adoptGlobalPalette(encoder, pending);
+    } else {
+        free(pending);
+    }
 }
 
 int GifEncoder_findClosest(GifEncoder* encoder, int c) {
@@ -487,7 +633,7 @@ void GifEncoder_writeImageDesc(GifEncoder* encoder) {
     GifEncoder_writeShort(encoder, encoder->width);
     GifEncoder_writeShort(encoder, encoder->height);
 
-    if (encoder->firstFrame) {
+    if (encoder->firstFrame || encoder->paletteMode == GIFENC_PALETTE_GLOBAL) {
         GifEncoder_writeByte(encoder, 0); // no LCT, use GCT
     } else {
         GifEncoder_writeByte(encoder,
@@ -550,7 +696,9 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
     if (!isValidFrameSize(encoder->width, encoder->height)) return 0;
 
     releaseFrameBuffers(encoder);
-    if (!copyFramePixels(encoder, pixel, width, height) || !analyzeFramePixels(encoder)) {
+    GlobalPalette* pending = NULL;
+    if (!copyFramePixels(encoder, pixel, width, height) || !analyzeFramePixels(encoder, &pending)) {
+        free(pending);
         releaseFrameBuffers(encoder);
         return 0;
     }
@@ -559,9 +707,11 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
     size_t encodedSize = 0;
     uint8_t* encodedData = encodeFramePixels(encoder, &encodedSize);
     if (!encodedData) {
+        free(pending);
         releaseFrameBuffers(encoder);
         return 0;
     }
+    if (pending) adoptGlobalPalette(encoder, pending);
 
     // Write frame
     if (encoder->firstFrame) {
@@ -573,7 +723,7 @@ int GifEncoder_addFrame(GifEncoder* encoder, uint8_t* pixel, int width, int heig
     GifEncoder_writeGraphicCtrlExt(encoder);
     GifEncoder_writeImageDesc(encoder);
 
-    if (!encoder->firstFrame) GifEncoder_writePalette(encoder);
+    if (!encoder->firstFrame && encoder->paletteMode != GIFENC_PALETTE_GLOBAL) GifEncoder_writePalette(encoder);
 
     int ok = writeEncodedPixels(encoder, encodedData, encodedSize);
     free(encodedData);

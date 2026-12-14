@@ -80,6 +80,8 @@ struct Config {
     int dither;
     bool transparent;
     bool padded; // canvas larger than the frame, exercising the crop/pad copy
+    int paletteMode;
+    bool samples; // add palette samples before the first frame (GIFENC_PALETTE_GLOBAL only)
 };
 
 static const int kFrameW = 24, kFrameH = 16;
@@ -105,7 +107,12 @@ static GifEncoder* createEncoder(const Config& c, FILE* f) {
     GifEncoder_setDither(e, c.dither);
     GifEncoder_setRepeat(e, 0);
     if (c.transparent) GifEncoder_setTransparent(e, 0x00FF00);
-    if (GifEncoder_startStream(e, f) != 1) {
+    bool ok = GifEncoder_setPaletteMode(e, c.paletteMode) == 1;
+    if (ok && c.samples) {
+        Bytes sample = makeFrame(3);
+        ok = GifEncoder_addPaletteSample(e, &sample[0], kFrameW, kFrameH) == 1;
+    }
+    if (!ok || GifEncoder_startStream(e, f) != 1) {
         GifEncoder_destroy(e);
         return NULL;
     }
@@ -167,8 +174,9 @@ static void runFailureCase(const Config& c, int failFrame, long failCall, const 
                 const int r = GifEncoder_addFrame(e, &frames[i][0], kFrameW, kFrameH);
                 disarm();
                 if (r != 0) {
-                    fprintf(stderr, "dither=%d transparent=%d padded=%d frame=%d call=%ld not reported\n",
-                            c.dither, (int)c.transparent, (int)c.padded, failFrame, failCall);
+                    fprintf(stderr, "dither=%d transparent=%d padded=%d palette=%d samples=%d frame=%d call=%ld not reported\n",
+                            c.dither, (int)c.transparent, (int)c.padded, c.paletteMode, (int)c.samples,
+                            failFrame, failCall);
                 }
                 CHECK(r == 0);
                 CHECK(streamSize(f) == before);
@@ -192,6 +200,8 @@ static void testCreateFailure() {
 }
 
 static void testFrameAllocationFailures() {
+    // palette: 0 = LOCAL, 1 = GLOBAL trained on the first frame, 2 = GLOBAL with samples
+    for (int palette = 0; palette <= 2; palette++)
     for (int dither = 0; dither <= 1; dither++)
         for (int transparent = 0; transparent <= 1; transparent++)
             for (int padded = 0; padded <= 1; padded++) {
@@ -199,6 +209,8 @@ static void testFrameAllocationFailures() {
                 c.dither = dither ? GIFENC_DITHER_FLOYD_STEINBERG : GIFENC_DITHER_NONE;
                 c.transparent = transparent != 0;
                 c.padded = padded != 0;
+                c.paletteMode = palette ? GIFENC_PALETTE_GLOBAL : GIFENC_PALETTE_LOCAL;
+                c.samples = palette == 2;
 
                 long callsA = 0, callsB = 0;
                 const Bytes reference = encodeReference(c, makeFrame(1), makeFrame(2), &callsA, &callsB);
@@ -211,9 +223,68 @@ static void testFrameAllocationFailures() {
             }
 }
 
+// Sample sizes chosen so the second call has to grow the reservoir.
+static const int kSampleSizes[2][2] = { { 6, 4 }, { 64, 48 } };
+
+static Bytes makeSample(int w, int h, int seed) {
+    Bytes px((size_t)w * h * 3);
+    for (size_t i = 0; i < px.size(); i++) px[i] = (uint8_t)(i * 7 + seed * 31);
+    return px;
+}
+
+// Encodes two palette samples and two frames in GLOBAL mode. If failCall > 0, allocation
+// call failCall of sample number failSample fails first; the call must report 0, release
+// what it allocated and leave the reservoir as before, so retrying gives the reference.
+static Bytes encodeWithSamples(int failSample, long failCall, long* sampleCalls) {
+    Bytes out;
+    FILE* f = tmpfile();
+    CHECK(f != NULL);
+    if (!f) return out;
+    GifEncoder* e = GifEncoder_create();
+    CHECK(e != NULL);
+    if (e) {
+        CHECK(GifEncoder_setPaletteMode(e, GIFENC_PALETTE_GLOBAL) == 1);
+        CHECK(GifEncoder_startStream(e, f) == 1);
+        for (int s = 0; s < 2; s++) {
+            const int w = kSampleSizes[s][0], h = kSampleSizes[s][1];
+            Bytes px = makeSample(w, h, s);
+            if (s == failSample && failCall > 0) {
+                const long live = g_live;
+                armFailure(failCall);
+                CHECK(GifEncoder_addPaletteSample(e, &px[0], w, h) == 0);
+                disarm();
+                CHECK(g_live == live);
+            }
+            armFailure(0);
+            CHECK(GifEncoder_addPaletteSample(e, &px[0], w, h) == 1);
+            if (sampleCalls) sampleCalls[s] = g_calls;
+        }
+        for (int i = 1; i <= 2; i++) {
+            Bytes frame = makeFrame(i);
+            CHECK(GifEncoder_addFrame(e, &frame[0], kFrameW, kFrameH) == 1);
+        }
+        CHECK(GifEncoder_finish(e) == 1);
+        out = readAll(f);
+        GifEncoder_destroy(e);
+    }
+    fclose(f);
+    CHECK(g_live == 0);
+    return out;
+}
+
+static void testPaletteSampleAllocationFailures() {
+    long calls[2] = { 0, 0 };
+    const Bytes reference = encodeWithSamples(-1, 0, calls);
+    CHECK(!reference.empty());
+    CHECK(calls[0] > 0 && calls[1] > 0);
+    for (int s = 0; s < 2; s++)
+        for (long k = 1; k <= calls[s]; k++) CHECK(encodeWithSamples(s, k, NULL) == reference);
+}
+
 int main() {
     testCreateFailure();
     testFrameAllocationFailures();
+    testPaletteSampleAllocationFailures();
 
     if (g_failures) {
         fprintf(stderr, "%d of %d checks failed\n", g_failures, g_checks);
