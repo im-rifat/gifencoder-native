@@ -9,6 +9,7 @@
 #include "NeuQuant.hpp"
 #include "FrameLimits.hpp"
 #include <limits.h>
+#include <math.h>
 
 // -------------------- Shared palette state --------------------
 
@@ -177,6 +178,8 @@ GifEncoder* GifEncoder_create() {
     encoder->diffTolerance = 0;
     encoder->transparentReserve = 0;
     encoder->diffState = NULL;
+    encoder->ditherStrength = 0.7f;
+    encoder->saturationBoost = 2.0f;
     return encoder;
 }
 
@@ -218,6 +221,20 @@ void GifEncoder_setQuality(GifEncoder* encoder, int quality) {
 void GifEncoder_setDither(GifEncoder* encoder, int mode) {
     if (!encoder) return;
     encoder->dither = mode == GIFENC_DITHER_FLOYD_STEINBERG ? mode : GIFENC_DITHER_NONE;
+}
+
+void GifEncoder_setDitherStrength(GifEncoder* encoder, float strength) {
+    if (!encoder) return;
+    if (strength < 0.0f) strength = 0.0f;
+    if (strength > 1.0f) strength = 1.0f;
+    encoder->ditherStrength = strength;
+}
+
+void GifEncoder_setSaturationBoost(GifEncoder* encoder, float boost) {
+    if (!encoder) return;
+    if (boost < 0.0f) boost = 0.0f;
+    if (boost > 4.0f) boost = 4.0f;
+    encoder->saturationBoost = boost;
 }
 
 int GifEncoder_setPaletteMode(GifEncoder* encoder, int mode) {
@@ -390,11 +407,14 @@ static int closestPaletteIndex(const uint8_t* rgbTab, int c, const uint8_t* used
 
 // -------------------- Floyd-Steinberg dithering --------------------
 
-// Errors are accumulated in sixteenths (the Floyd-Steinberg weight denominator) and scaled
-// by kDitherStrength / 16 when read back. Full strength over-amplifies noise on smooth
-// content; applying the scale at read time avoids a truncation dead zone for small errors.
-static const int kDitherStrength = 15;
-static const int kDitherScale = 16 * 16;
+// Errors are accumulated in sixteenths (the Floyd-Steinberg weight denominator) and scaled by
+// the runtime dither strength (0..1) when read back: strength 1 reproduces full-strength
+// diffusion (accumulated / 16), strength 0 disables it. Full strength over-amplifies noise on
+// smooth content; applying the scale at read time avoids a truncation dead zone for small
+// errors. The float strength is pre-multiplied into a fixed-point factor (kDitherStrengthUnit)
+// once per frame so the inner loop stays integer-only.
+static const int kDitherStrengthUnit = 4096;             // fixed-point unit for the strength factor
+static const int kDitherScale = 16 * kDitherStrengthUnit; // sixteenths * strength-unit denominator
 
 // Palette copy sorted by green, for an exact squared-distance nearest-colour search that
 // stops once the green difference alone exceeds the best distance found.
@@ -464,9 +484,10 @@ static inline int clampByte(int v) {
     return v < 0 ? 0 : (v > 255 ? 255 : v);
 }
 
-// Rounds half away from zero without shifting negative values.
-static inline int diffusedError(int accumulated) {
-    const int v = accumulated * kDitherStrength;
+// Rounds half away from zero without shifting negative values. strengthFixed is
+// round(ditherStrength * kDitherStrengthUnit), so the result is accumulated / 16 * strength.
+static inline int diffusedError(int accumulated, int strengthFixed) {
+    const int v = accumulated * strengthFixed;
     return v >= 0 ? (v + kDitherScale / 2) / kDitherScale
                   : -((-v + kDitherScale / 2) / kDitherScale);
 }
@@ -562,6 +583,10 @@ static int ditherFloydSteinberg(GifEncoder* encoder, const FrameRegion* region) 
         encoder->transIndex = excluded;
     }
 
+    // Pre-multiply the strength (already clamped by GifEncoder_setDitherStrength) into a
+    // fixed-point factor so diffusedError stays integer-only.
+    const int strengthFixed = (int)(encoder->ditherStrength * (float)kDitherStrengthUnit + 0.5f);
+
     DitherPalette pal;
     buildDitherPalette(&pal, tab, excluded);
 
@@ -594,7 +619,7 @@ static int ditherFloydSteinberg(GifEncoder* encoder, const FrameRegion* region) 
 
             int c[3];
             for (int ch = 0; ch < 3; ch++) {
-                c[ch] = clampByte(src[ch] + diffusedError(err[ch]));
+                c[ch] = clampByte(src[ch] + diffusedError(err[ch], strengthFixed));
                 err[ch] = 0;
             }
             const int index = nearestDitherColor(&pal, c[0], c[1], c[2]);
@@ -659,6 +684,86 @@ static void mapRegionNearest(GifEncoder* encoder, NeuQuant* network, const Frame
 // pixels if fewer), so that small regions in GIFENC_PALETTE_LOCAL mode still get a converged palette.
 static const int kMinRegionTrainingPixels = 16384;
 
+// Saturation weighting: pixels at or above this saturation (BGR (max-min)/max, scaled to
+// 0..256) are duplicated in the training input, up to this many extra copies.
+static const int kSaturationThresholdFixed = (int)(0.35f * 256.0f + 0.5f); // ~90 of 256
+static const int kMaxExtraCopies = 3;
+
+// Builds a saturation-weighted copy of a tightly-packed BGR buffer so NeuQuant allocates more
+// neurons to small vivid regions instead of merging them to grey/brown under its frequency
+// bias. Each pixel is emitted once; a pixel whose saturation reaches kSaturationThresholdFixed
+// is emitted up to kMaxExtraCopies extra times, scaled by boost. Changes only which colours the
+// palette learns, never the nearest-colour mapping or dithering. Writes the output pixel count
+// to *outPixels. Returns NULL (and leaves *outPixels untouched) when the effective boost is <= 0,
+// so the caller trains on the input unchanged with no allocation. The caller frees the buffer.
+//
+// The boost is fraction-gated: it protects SMALL saturated areas (a green plant or pink lips in
+// an otherwise neutral frame), not frames that are vivid everywhere. Pass 1 counts how large a
+// fraction of the frame is saturated; the incoming boost ramps linearly from full (at/below
+// kBoostFrac*Lo) down to zero (at/above kBoostFracHi). A rainbow/neon frame is saturated almost
+// everywhere, so its effective boost is zero: no duplication, full palette restored. A small
+// vivid patch leaves the fraction low, so the boost (and its protection) is kept.
+//
+// Memory is bounded: output is at most (1 + kMaxExtraCopies) * inPixels pixels and never more
+// than maxPixels (pass 0 for no extra cap). Callers pass either a small canvas (the demo forces
+// 225x400 ~= 90k px) or the sample reservoir capped at kPaletteSampleCapacity, so worst case
+// stays small; the reservoir is never weight-expanded past kPaletteSampleCapacity.
+static const float kBoostFracLo = 0.15f; // at/below this saturated fraction -> full boost
+static const float kBoostFracHi = 0.45f; // at/above this saturated fraction -> zero boost
+static uint8_t* buildSaturationWeightedBgr(const uint8_t* bgr, int inPixels, float boost,
+                                           int maxPixels, int* outPixels) {
+    if (!bgr || inPixels <= 0 || boost <= 0.0f) return NULL;
+
+    // Pass 1: measure the saturated-pixel fraction and ramp the boost down as it rises.
+    int satCount = 0;
+    for (int i = 0; i < inPixels; i++) {
+        const uint8_t* p = bgr + (size_t)i * 3;
+        const int b = p[0], g = p[1], r = p[2];
+        int maxc = b > g ? b : g; if (r > maxc) maxc = r;
+        int minc = b < g ? b : g; if (r < minc) minc = r;
+        const int sat = maxc == 0 ? 0 : ((maxc - minc) * 256) / maxc; // saturation scaled 0..256
+        if (sat >= kSaturationThresholdFixed) satCount++;
+    }
+    const float frac = (float)satCount / (float)inPixels; // inPixels > 0 guaranteed above
+    float t = (kBoostFracHi - frac) / (kBoostFracHi - kBoostFracLo);
+    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+    const float effectiveBoost = boost * t;
+    if (effectiveBoost <= 0.0f) return NULL; // uniformly-saturated frame: train on input unchanged
+
+    long long worst = (long long)(1 + kMaxExtraCopies) * inPixels;
+    if (maxPixels > 0 && maxPixels < worst) worst = maxPixels;
+    const int cap = (int)worst;
+
+    uint8_t* out = (uint8_t*)malloc((size_t)cap * 3);
+    if (!out) return NULL;
+
+    // Pass 2: emit each pixel once plus effectiveBoost-scaled extra copies for saturated pixels.
+    int n = 0;
+    for (int i = 0; i < inPixels && n < cap; i++) {
+        const uint8_t* p = bgr + (size_t)i * 3;
+        const int b = p[0], g = p[1], r = p[2];
+        int maxc = b > g ? b : g; if (r > maxc) maxc = r;
+        int minc = b < g ? b : g; if (r < minc) minc = r;
+        const int sat = maxc == 0 ? 0 : ((maxc - minc) * 256) / maxc; // saturation scaled 0..256
+
+        int copies = 1;
+        if (sat >= kSaturationThresholdFixed) {
+            int extra = (int)lroundf(effectiveBoost * (float)sat / 256.0f);
+            if (extra > kMaxExtraCopies) extra = kMaxExtraCopies;
+            copies += extra;
+        }
+        for (int c = 0; c < copies && n < cap; c++, n++) {
+            uint8_t* d = out + (size_t)n * 3;
+            d[0] = (uint8_t)b;
+            d[1] = (uint8_t)g;
+            d[2] = (uint8_t)r;
+        }
+    }
+
+    *outPixels = n;
+    return out;
+}
+
 // Builds the palette and index buffer for region of encoder->pixels (width x height BGR).
 // In GIFENC_PALETTE_GLOBAL mode the first frame trains the shared palette (from the
 // collected samples, else from the frame) and returns it in *pending for the caller to
@@ -700,17 +805,39 @@ static int analyzeFramePixels(GifEncoder* encoder, GlobalPalette** pending, Fram
     } else {
         const PaletteSamples* samples = global ? (const PaletteSamples*)encoder->paletteSamples : NULL;
         uint8_t* regionPixels = NULL; // copy of a region narrower than the canvas
+        uint8_t* weightedBgr = NULL;  // saturation-weighted training input; read until NeuQuant_process returns
         if (samples && samples->count > 0) {
             // The reservoir is capped, so with the quality setting alone a large frame would
             // train on fewer pixels from samples than from itself. Lower the sampling factor
             // (down to 1) so that at least as many pixels as the frame alone would give are
             // used, or every sample when fewer are held.
+            // Over-represent vivid colours in the shared palette's training input. The factor is
+            // derived from the ACTUAL trained pixel count (the weighted count), so the net still
+            // sees a sane fraction. The weighted buffer is capped at the reservoir capacity so it
+            // never expands past kPaletteSampleCapacity.
+            int trainPix = samples->count;
+            uint8_t* trainBgr = samples->bgr;
+            int weightedPix = 0;
+            weightedBgr = buildSaturationWeightedBgr(samples->bgr, samples->count,
+                                                     encoder->saturationBoost,
+                                                     kPaletteSampleCapacity, &weightedPix);
+            if (weightedBgr) { trainBgr = weightedBgr; trainPix = weightedPix; }
             int factor = encoder->sample;
-            const long long scaled = (long long)encoder->sample * samples->count / nPix;
+            const long long scaled = (long long)encoder->sample * trainPix / nPix;
             if (scaled < factor) factor = scaled < 1 ? 1 : (int)scaled;
-            NeuQuant_init(&nq, samples->bgr, samples->count * 3, factor);
+            NeuQuant_init(&nq, trainBgr, trainPix * 3, factor);
         } else if (fullRegion) {
-            NeuQuant_init(&nq, encoder->pixels, len, encoder->sample);
+            // Over-represent vivid colours in the per-frame palette's training input. The sampling
+            // factor is preserved: the weighted buffer is larger, so the net trains on
+            // proportionally more pixels, which is the intended effect.
+            int weightedPix = 0;
+            weightedBgr = buildSaturationWeightedBgr(encoder->pixels, nPix,
+                                                     encoder->saturationBoost, 0, &weightedPix);
+            if (weightedBgr) {
+                NeuQuant_init(&nq, weightedBgr, weightedPix * 3, encoder->sample);
+            } else {
+                NeuQuant_init(&nq, encoder->pixels, len, encoder->sample);
+            }
         } else {
             uint8_t* input;
             if (region->w == encoder->width) {
@@ -735,6 +862,7 @@ static int analyzeFramePixels(GifEncoder* encoder, GlobalPalette** pending, Fram
 
         encoder->colorTab = NeuQuant_process(&nq); // RGB palette
         free(regionPixels);
+        free(weightedBgr);
         nq.thepicture = NULL; // training input is not retained
         if (!encoder->colorTab) return 0;
 

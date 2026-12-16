@@ -47,6 +47,8 @@ typedef struct {
     int diffTolerance;       // per-channel tolerance for unchanged pixels (frame differencing)
     int transparentReserve;  // reserve a palette slot for the transparent colour
     void* diffState;         // internal: displayed-pixel reference of the current stream (frame differencing)
+    float ditherStrength;    // Floyd-Steinberg diffusion strength 0..1 (appended to keep field offsets stable)
+    float saturationBoost;   // palette saturation weighting 0..4 (appended to keep field offsets stable)
 } GifEncoder;
 
 // Dither modes for GifEncoder_setDither.
@@ -83,6 +85,16 @@ void GifEncoder_setFrameRate(GifEncoder* encoder, float fps);
 void GifEncoder_setQuality(GifEncoder* encoder, int quality);
 // Selects a GIFENC_DITHER_* mode for subsequent frames; unknown modes select GIFENC_DITHER_NONE.
 void GifEncoder_setDither(GifEncoder* encoder, int mode);
+// Scales Floyd-Steinberg error diffusion: strength is clamped to 0..1 (0 = no diffusion, like
+// nearest-colour; 1 = full-strength Floyd-Steinberg). Default 0.7. Only applies when the dither
+// mode is GIFENC_DITHER_FLOYD_STEINBERG; ignored for a NULL encoder.
+void GifEncoder_setDitherStrength(GifEncoder* encoder, float strength);
+// Over-represents high-saturation pixels when training the palette so small vivid regions (a
+// green plant, pink lips) keep palette slots instead of being merged to grey/brown by
+// NeuQuant's frequency bias. boost is clamped to 0..4 (0 = off, old behaviour; default 2.0).
+// Affects only which colours the palette learns, not nearest-colour mapping or dithering;
+// ignored for a NULL encoder.
+void GifEncoder_setSaturationBoost(GifEncoder* encoder, float boost);
 // Selects a GIFENC_PALETTE_* mode. Returns 0 (and changes nothing) for a NULL encoder, an
 // unknown mode, or once a frame of the current stream has been written. The mode persists
 // across finish(). Switching to GIFENC_PALETTE_LOCAL discards collected palette samples.
