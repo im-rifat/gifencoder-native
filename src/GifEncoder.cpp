@@ -694,16 +694,41 @@ static const int kMaxExtraCopies = 3;
 // bias. Each pixel is emitted once; a pixel whose saturation reaches kSaturationThresholdFixed
 // is emitted up to kMaxExtraCopies extra times, scaled by boost. Changes only which colours the
 // palette learns, never the nearest-colour mapping or dithering. Writes the output pixel count
-// to *outPixels. Returns NULL (and leaves *outPixels untouched) when boost <= 0, so the caller
-// trains on the input unchanged with no allocation. The caller frees the returned buffer.
+// to *outPixels. Returns NULL (and leaves *outPixels untouched) when the effective boost is <= 0,
+// so the caller trains on the input unchanged with no allocation. The caller frees the buffer.
+//
+// The boost is fraction-gated: it protects SMALL saturated areas (a green plant or pink lips in
+// an otherwise neutral frame), not frames that are vivid everywhere. Pass 1 counts how large a
+// fraction of the frame is saturated; the incoming boost ramps linearly from full (at/below
+// kBoostFrac*Lo) down to zero (at/above kBoostFracHi). A rainbow/neon frame is saturated almost
+// everywhere, so its effective boost is zero: no duplication, full palette restored. A small
+// vivid patch leaves the fraction low, so the boost (and its protection) is kept.
 //
 // Memory is bounded: output is at most (1 + kMaxExtraCopies) * inPixels pixels and never more
 // than maxPixels (pass 0 for no extra cap). Callers pass either a small canvas (the demo forces
 // 225x400 ~= 90k px) or the sample reservoir capped at kPaletteSampleCapacity, so worst case
 // stays small; the reservoir is never weight-expanded past kPaletteSampleCapacity.
+static const float kBoostFracLo = 0.15f; // at/below this saturated fraction -> full boost
+static const float kBoostFracHi = 0.45f; // at/above this saturated fraction -> zero boost
 static uint8_t* buildSaturationWeightedBgr(const uint8_t* bgr, int inPixels, float boost,
                                            int maxPixels, int* outPixels) {
     if (!bgr || inPixels <= 0 || boost <= 0.0f) return NULL;
+
+    // Pass 1: measure the saturated-pixel fraction and ramp the boost down as it rises.
+    int satCount = 0;
+    for (int i = 0; i < inPixels; i++) {
+        const uint8_t* p = bgr + (size_t)i * 3;
+        const int b = p[0], g = p[1], r = p[2];
+        int maxc = b > g ? b : g; if (r > maxc) maxc = r;
+        int minc = b < g ? b : g; if (r < minc) minc = r;
+        const int sat = maxc == 0 ? 0 : ((maxc - minc) * 256) / maxc; // saturation scaled 0..256
+        if (sat >= kSaturationThresholdFixed) satCount++;
+    }
+    const float frac = (float)satCount / (float)inPixels; // inPixels > 0 guaranteed above
+    float t = (kBoostFracHi - frac) / (kBoostFracHi - kBoostFracLo);
+    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+    const float effectiveBoost = boost * t;
+    if (effectiveBoost <= 0.0f) return NULL; // uniformly-saturated frame: train on input unchanged
 
     long long worst = (long long)(1 + kMaxExtraCopies) * inPixels;
     if (maxPixels > 0 && maxPixels < worst) worst = maxPixels;
@@ -712,6 +737,7 @@ static uint8_t* buildSaturationWeightedBgr(const uint8_t* bgr, int inPixels, flo
     uint8_t* out = (uint8_t*)malloc((size_t)cap * 3);
     if (!out) return NULL;
 
+    // Pass 2: emit each pixel once plus effectiveBoost-scaled extra copies for saturated pixels.
     int n = 0;
     for (int i = 0; i < inPixels && n < cap; i++) {
         const uint8_t* p = bgr + (size_t)i * 3;
@@ -722,7 +748,7 @@ static uint8_t* buildSaturationWeightedBgr(const uint8_t* bgr, int inPixels, flo
 
         int copies = 1;
         if (sat >= kSaturationThresholdFixed) {
-            int extra = (int)lroundf(boost * (float)sat / 256.0f);
+            int extra = (int)lroundf(effectiveBoost * (float)sat / 256.0f);
             if (extra > kMaxExtraCopies) extra = kMaxExtraCopies;
             copies += extra;
         }
